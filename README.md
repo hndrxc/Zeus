@@ -14,6 +14,7 @@ Extract `dead-letter-windows-x64.zip` and launch `dead-letter.exe`. If you have 
 | Left mouse button or J | Strike. Hold to chain a slash, a backhand and a finishing chop. A swing can cut hostile projectiles in front of the courier. |
 | Right mouse button or K | Cast a ranged seal. Hold to repeat as the cooldown expires. |
 | Space in a hall or during combat | Dash with brief invulnerability |
+| E | Interact with the door or sign at hand: enter a doorway, return to a cleared stop, or continue onward |
 | 1, 2, 3 or click an endorsement | Choose an upgrade between chambers |
 | Esc | Pause or resume play. Losing window focus also pauses. |
 | O or click Settings on the title or pause menu | Open Settings |
@@ -22,7 +23,7 @@ Extract `dead-letter-windows-x64.zip` and launch `dead-letter.exe`. If you have 
 | Tab or click Skip drill | Skip the opening drill |
 | T on the title or results screen | Start a run that opens with the drill |
 
-For keyboard-only play, J and K aim in the movement direction, or along the courier’s last facing when standing still. Move the mouse to return to pointer aiming.
+For keyboard-only play, J and K aim in the movement direction, or along the courier’s last facing when standing still. E opens doors and passages without a mouse; the door prompt says what it does. Move the mouse to return to pointer aiming.
 
 Settings lets you hide the in-arena aim marker without changing how aiming works, or hide the title and pause control hints. Changes save immediately for the current user and survive game restarts. **Reset Defaults** turns both options back on. Missing, damaged or older settings files start the game with defaults.
 
@@ -32,10 +33,10 @@ The results screen shows the full delivery seed. A same-seed retry returns to th
 
 ## A delivery from start to finish
 
-Before the first two fights, follow the route card to the delivery door. Each hall has a landmark and an optional loop that rejoins the main route. You can walk and dash in the halls, but strikes and casts only work in combat. The Postmaster’s Office has no separate hall.
+Before the first two fights, follow the route card and the door prompts to the delivery door. Each hall has a landmark, an optional loop that rejoins the main route, and a side door to an optional encounter. You can walk and dash in the halls, but strikes and casts only work in combat. Clearing a stop unlocks the hall’s return and onward passages; the optional side encounters offer no endorsements. Revisiting a cleared stop keeps its state and offers. The Postmaster’s Office has no separate hall.
 
-1. **Sorting Floor.** Find the sorting hall’s delivery door to enter the chamber. On the first delivery of a session, a short drill prompts you to strike, cast and dash before the waves begin. Finishing or skipping it leaves the seeded run unchanged. Clear two waves: two Bailiffs open with lunges you can sidestep or dash through, then Censors introduce ranged fire. Later non-boss waves vary the mix of Bailiffs and Censors by delivery seed.
-2. **Dead Letter Vault.** Walk through the archive stacks to reach the Vault chamber. Clear three waves of mixed clerks. The second and third Vault waves each bring a Ward Clerk, a support enemy that shields the nearest nearby Bailiff or Censor; that recipient takes 60% less damage. A diamond marks the Ward Clerk, a shield marks the protected recipient, and a lavender tether shows the active connection. Defeat the Ward Clerk or separate the two to drop the protection. Support placement follows the delivery seed. After each of the first two chambers, pick one of three endorsements. The choice applies for the run; the repair before the next encounter restores 25 HP up to your maximum.
+1. **Sorting Floor.** Find the sorting hall’s delivery door to enter the chamber. On the first delivery of a session, a short drill prompts you to strike, cast and dash before the waves begin. Finishing or skipping it leaves the seeded run unchanged. Clear two waves: two Bailiffs open with lunges you can sidestep or dash through, then Censors introduce ranged fire. Later non-boss waves vary the mix of Bailiffs and Censors by delivery seed. Clearing the delivery returns you to the hall in a cleared state: the onward door opens the endorsement pick, while the return door stays locked until the hall’s optional side encounter is also sorted.
+2. **Dead Letter Vault.** Walk through the archive stacks to reach the Vault chamber. Clear three waves of mixed clerks. The second and third Vault waves each bring a Ward Clerk, a support enemy that shields the nearest nearby Bailiff or Censor; that recipient takes 60% less damage. A diamond marks the Ward Clerk, a shield marks the protected recipient, and a lavender tether shows the active connection. Defeat the Ward Clerk or separate the two to drop the protection. Support placement follows the delivery seed. After each of the first two required stops, the onward door opens the endorsement pick: choose one of three. The choice applies for the run; the repair before the next encounter restores 25 HP up to your maximum. Optional side encounters sort no endorsements.
 3. **Postmaster’s Office.** Look for the postmaster’s desk and crest behind the floor. Face the Postmaster. At half health the boss briefly becomes invulnerable and begins its second shift. Watch the floor markings for charge lanes and projectile patterns.
 
 Each endorsement card lists the stats it changes as current → resulting values, so you can compare the real effect of each pick. Move speed and strike reach also show the percentage change. The Pressure Valve card shows your hull on entering the next chamber, after the 25 HP repair, without and with the valve. Pressing 1, 2 or 3 or clicking a card applies exactly what the card shows.

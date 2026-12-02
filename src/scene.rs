@@ -15,8 +15,8 @@ use gpui::{
 };
 
 use crate::engine::{
-    EffectKind, Enemy, EnemyKind, Game, Phase, Vec2, ARENA, ATT_CHARGE, ATT_FAN, ATT_RING,
-    ATT_SUMMON, SHOCKWAVE_BOLTS,
+    EffectKind, Enemy, EnemyKind, Game, Passage, PassageKind, Phase, Vec2, ARENA, ATT_CHARGE,
+    ATT_FAN, ATT_RING, ATT_SUMMON, SHOCKWAVE_BOLTS,
 };
 use crate::floor::{floor_for, Block, Floor};
 
@@ -474,6 +474,10 @@ struct Snapshot {
     combat: bool,
     /// Walking a hall: no arena rim, water motes or combat cues.
     hall: bool,
+    /// Walking a cleared chamber: aim and walking remain, enemies do not.
+    cleared: bool,
+    /// Doorway props (at most two), straight from `Game::passages`.
+    passages: [Option<Passage>; 2],
     chamber: usize,
     /// (source, target) indices into `foes`, straight from `Game::wards`.
     wards: Vec<(usize, usize)>,
@@ -724,6 +728,17 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     for f in &snap.foes {
         pen.shadow(f.pos, f.kind.shadow(), 1.0);
     }
+    // Doorway anchors: quiet floor mats under the standing props, plus a
+    // visible cleared stamp on a finished hall door. Kept soft so enemy
+    // warnings stay dominant.
+    for p in snap.passages.iter().flatten() {
+        passage_mat(&mut pen, p);
+    }
+    for p in snap.passages.iter().flatten() {
+        if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
+            cleared_stamp(&mut pen, p.position, t);
+        }
+    }
 
     // Wave entry points: brass postmarks (never wax-red, which means "attack")
     // that close in as the clerk is about to surface, then hold under it while
@@ -934,8 +949,266 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
             reticle(&mut pen, &hero, a, t);
         }
     }
-    if snap.combat || snap.hall {
+    if snap.combat || snap.cleared {
+        if let Some(a) = snap.aim {
+            // Aim only: no strike cone or cast lane in a cleared room.
+            reticle(&mut pen, &hero, a, t);
+        }
+    }
+    if snap.combat || snap.hall || snap.cleared {
         dash_ring(&mut pen, &hero);
+    }
+}
+// -------------------------------------------------------------- passages ---
+
+/// Contact mat for a doorway prop: quiet floor anchor under the standing sign
+/// or frame.
+fn passage_mat(pen: &mut Pen, p: &Passage) {
+    pen.arc(
+        p.position,
+        0.0,
+        0.55,
+        0.0,
+        TAU,
+        0.0,
+        Some(col(INK, 0.20)),
+        Some((1.0, col(INK, 0.30))),
+    );
+    pen.arc(
+        p.position,
+        0.0,
+        0.28,
+        0.0,
+        TAU,
+        0.0,
+        Some(col(INK, 0.24)),
+        None,
+    );
+}
+
+/// Unmistakable cleared marker: a brass postmark stamp on the hall floor in
+/// front of the hall door, with a pearl check core.
+fn cleared_stamp(pen: &mut Pen, pos: Vec2, t: f32) {
+    let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+    let r = 28.0 + 2.5 * pulse;
+    pen.disc(pos.x, pos.y, 0.0, r, col(BRASS, 0.55));
+    pen.disc(pos.x, pos.y, 0.0, r * 0.66, col(INK, 0.8));
+    let base = (pos.x, pos.y, 0.0);
+    for i in 0..10u32 {
+        let a = i as f32 / 10.0 * TAU + hash01(i + 231) * 0.25;
+        let r0 = r * 0.72;
+        let r1 = r * (0.92 + 0.08 * pulse);
+        let (ca, sa) = (a.cos(), a.sin());
+        pen.line(
+            ground_pt(base, ca * r0, sa * r0),
+            ground_pt(base, ca * r1, sa * r1),
+            1.6,
+            col(BRASS, 0.9),
+        );
+    }
+    let check = [
+        ground_pt(base, -15.0, 8.0),
+        ground_pt(base, -4.0, -4.0),
+        ground_pt(base, 15.0, 2.0),
+    ];
+    pen.path(&check, false, None, Some((2.6, col(PEARL, 1.0))));
+}
+
+/// Corners of a screen-aligned plate: `w` design px wide, `h` tall, bottom
+/// edge at height `z0`, centred horizontally on the ground anchor `c`.
+fn plate(c: Vec2, z0: f32, w: f32, h: f32) -> [(f32, f32, f32); 4] {
+    let k = w / 176.0;
+    let dz = h / 52.0;
+    [
+        (c.x - k, c.y - k, z0),
+        (c.x + k, c.y + k, z0),
+        (c.x + k, c.y + k, z0 + dz),
+        (c.x - k, c.y - k, z0 + dz),
+    ]
+}
+
+/// Fill a plate with a dark under-stroke and a bright rim.
+fn plate_face(pen: &mut Pen, pts: &[(f32, f32, f32); 4], fill: Hsla, edge: Hsla, edge_w: f32) {
+    pen.path(pts, true, None, Some((edge_w + 1.8, col(INK, 0.9))));
+    pen.path(pts, true, Some(fill), Some((edge_w, edge)));
+}
+
+/// Stroke screen-aligned polylines: each mark is a list of (right, up)
+/// design-px offsets from `base`.
+fn screen_marks(pen: &mut Pen, base: (f32, f32, f32), marks: &[&[(f32, f32)]], w: f32, c: Hsla) {
+    let mut pts = [(0.0, 0.0, 0.0); 18];
+    for m in marks {
+        debug_assert!(m.len() <= pts.len());
+        for (i, &(r, u)) in m.iter().enumerate() {
+            pts[i] = ward_pt(base, r, u);
+        }
+        pen.path(&pts[..m.len()], false, None, Some((w, c)));
+    }
+}
+
+/// A plaque above a hall threshold. The required room has an envelope plate,
+/// the optional room a diamond. Cleared plaques have a brass rim.
+fn hall_sign(pen: &mut Pen, p: &Passage, t: f32) {
+    let c = Vec2::new(p.position.x, p.position.y + 0.28);
+    let k = if p.nearby { 1.0 } else { 0.82 };
+    let accent = if p.cleared { BRASS } else { TEAL };
+    let hue = if p.kind == PassageKind::Delivery {
+        3
+    } else {
+        7
+    };
+    let glow = 0.85 + 0.1 * (t * 3.0 + hash01(hue)).sin();
+    let w = 52.0 * k;
+    let h = 34.0 * k;
+    let z0 = 2.24;
+    let base = (c.x, c.y, z0 + h / 104.0);
+    let face = col(TEAL_DEEP, 0.96 * k);
+    let rim = col(accent, glow * k);
+    if p.kind == PassageKind::Delivery {
+        let pts = plate(c, z0, w, h);
+        plate_face(pen, &pts, face, rim, 2.0);
+        let env: [&[(f32, f32)]; 2] = [
+            &[
+                (-w * 0.26, -h * 0.16),
+                (w * 0.26, -h * 0.16),
+                (w * 0.26, h * 0.18),
+                (-w * 0.26, h * 0.18),
+                (-w * 0.26, -h * 0.16),
+            ],
+            &[(-w * 0.26, -h * 0.16), (0.0, 0.02), (w * 0.26, -h * 0.16)],
+        ];
+        screen_marks(pen, base, &env, 1.8, col(PEARL, 0.95));
+    } else {
+        let kd = w / 176.0;
+        let dz = h / 52.0;
+        let pts = [
+            (c.x, c.y, z0 + dz),
+            (c.x + kd, c.y + kd, z0 + dz * 0.5),
+            (c.x, c.y, z0),
+            (c.x - kd, c.y - kd, z0 + dz * 0.5),
+        ];
+        plate_face(pen, &pts, face, rim, 2.0);
+        let arrows: [&[(f32, f32)]; 2] = [
+            &[
+                (-w * 0.14, -h * 0.22),
+                (w * 0.10, 0.0),
+                (-w * 0.14, h * 0.22),
+            ],
+            &[
+                (w * 0.14, -h * 0.22),
+                (-w * 0.10, 0.0),
+                (w * 0.14, h * 0.22),
+            ],
+        ];
+        screen_marks(pen, base, &arrows, 1.8, col(PEARL, 0.95));
+    }
+}
+
+/// A grounded door frame in a chamber: jamb posts and a lintel around the
+/// threshold, with a hanging sign. Locked thresholds show a closed panel with
+/// a brass lock; open ones spill light and hang a chevron sign (toward the
+/// next hall for Onward, back for Return). Cleared frames gain a brass seal.
+fn chamber_frame(pen: &mut Pen, p: &Passage, onward: bool, t: f32) {
+    let c = p.position;
+    let k = if p.nearby { 1.0 } else { 0.85 };
+    let half = 26.0;
+    let z_top = 1.62;
+    let z_lintel = 1.42;
+    // `side` shifts the post sideways on screen; `z` is a true world height,
+    // so the frame stands upright from the floor instead of lying flat.
+    let pier = |side: f32, z: f32| ward_pt((c.x, c.y, z), side, 0.0);
+    for side in [-half, half] {
+        let a = pier(side, 0.0);
+        let b = pier(side, z_top);
+        pen.line(a, b, 5.0, col(INK, 0.95));
+        pen.line(a, b, 2.6, col(PEARL, 0.55 * k));
+    }
+    let l0 = pier(-half, z_lintel);
+    let l1 = pier(half, z_lintel);
+    pen.line(l0, l1, 5.0, col(INK, 0.95));
+    pen.line(l0, l1, 2.6, col(PEARL, 0.6 * k));
+
+    let sw = 54.0 * k;
+    let sh = 34.0 * k;
+    let sign_z = 0.72;
+    let base = (c.x, c.y, sign_z + sh / 104.0);
+    if p.locked {
+        // Closed door panel with a brass lock.
+        let pts = plate(c, 0.12, 60.0 * k, z_lintel * 52.0 - 10.0);
+        plate_face(pen, &pts, col(INK, 0.55), col(PEARL, 0.4), 1.6);
+        let lb = (c.x, c.y, 0.74);
+        let mut shackle = [(0.0, 0.0); 17];
+        for (i, s) in shackle.iter_mut().enumerate() {
+            let a = PI * i as f32 / 16.0;
+            *s = (8.0 * a.cos(), 2.0 + 8.0 * a.sin());
+        }
+        screen_marks(pen, lb, &[&shackle[..]], 2.2, col(BRASS, 0.95));
+        let body: [&[(f32, f32)]; 2] = [
+            &[
+                (-7.0, 5.0),
+                (7.0, 5.0),
+                (7.0, -5.0),
+                (-7.0, -5.0),
+                (-7.0, 5.0),
+            ],
+            &[(-2.0, -5.0), (-2.0, -9.0), (2.0, -9.0), (2.0, -5.0)],
+        ];
+        screen_marks(pen, lb, &body, 2.0, col(BRASS, 0.95));
+    } else {
+        // Open threshold: light spills through the frame.
+        let light = [
+            (c.x - 0.13, c.y - 0.13, 0.0),
+            (c.x + 0.13, c.y + 0.13, 0.0),
+            (c.x + 0.13, c.y + 0.13, z_lintel - 0.14),
+            (c.x - 0.13, c.y - 0.13, z_lintel - 0.14),
+        ];
+        let breathe = 0.09 + 0.05 * ((t * 2.0).sin() + 1.0);
+        pen.path(&light, true, Some(col(PEARL, breathe)), None);
+        let pts = plate(c, sign_z, sw, sh);
+        let accent = if p.cleared { BRASS } else { TEAL };
+        plate_face(
+            pen,
+            &pts,
+            col(TEAL_DEEP, 0.96 * k),
+            col(accent, 0.92 * k),
+            1.8,
+        );
+        let chev: [&[(f32, f32)]; 1] = if onward {
+            [&[
+                (-sw * 0.16, -sh * 0.24),
+                (sw * 0.12, 0.0),
+                (-sw * 0.16, sh * 0.24),
+            ]]
+        } else {
+            [&[
+                (sw * 0.16, -sh * 0.24),
+                (-sw * 0.12, 0.0),
+                (sw * 0.16, sh * 0.24),
+            ]]
+        };
+        screen_marks(pen, base, &chev, 2.0, col(accent, 0.95));
+        if p.cleared {
+            let zs = sign_z + sh / 52.0 * 0.5;
+            pen.disc(c.x, c.y, zs, 5.0 * k, col(BRASS, 0.95));
+            pen.disc(c.x, c.y, zs, 2.0 * k, col(INK, 0.95));
+        }
+    }
+}
+
+/// Door frames and plaques sit behind the actors and combat cues.
+fn paint_passages(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
+    let mut pen = Pen {
+        win,
+        fit: snap.fit,
+        org: (f32::from(b.origin.x), f32::from(b.origin.y)),
+    };
+    let t = snap.time;
+    for p in snap.passages.iter().flatten() {
+        match p.kind {
+            PassageKind::Delivery | PassageKind::Detour => hall_sign(&mut pen, p, t),
+            PassageKind::Return => chamber_frame(&mut pen, p, false, t),
+            PassageKind::Onward => chamber_frame(&mut pen, p, true, t),
+        }
     }
 }
 
@@ -1315,6 +1588,11 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
     let hall = world.floor().and_then(|f| hall_art(f.id).map(|a| (f, a)));
     let in_hall = world.floor().is_some();
     let lost = world.phase == Phase::Lost;
+    let cleared = world.phase == Phase::Cleared;
+    let mut passages = [None; 2];
+    for (slot, p) in passages.iter_mut().zip(world.passages()) {
+        *slot = Some(p);
+    }
 
     // Depth-sorted actor list: (depth, foe index or None for the courier).
     let mut order: Vec<(f32, Option<usize>)> = Vec::with_capacity(foes.len() + 1);
@@ -1336,6 +1614,8 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
         aim,
         combat,
         hall: in_hall,
+        cleared,
+        passages,
         chamber: world.chamber,
     });
     let front = Arc::clone(&ground);
@@ -1398,7 +1678,10 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
     root = root.child(
         canvas(
             |_, _, _| (),
-            move |b, _, win, _| paint_ground(&ground, b, win),
+            move |b, _, win, _| {
+                paint_passages(&ground, b, win);
+                paint_ground(&ground, b, win);
+            },
         )
         .absolute()
         .size_full(),
@@ -1469,7 +1752,6 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
             root = root.child(piece);
         }
     }
-
     root = root.child(
         canvas(
             |_, _, _| (),
@@ -1490,6 +1772,14 @@ fn ward_pt(c: (f32, f32, f32), ox: f32, up: f32) -> (f32, f32, f32) {
     // Projection: screen x = 44 * (x + y), screen y drops 52 px per unit z.
     let k = ox / 88.0;
     (c.0 + k, c.1 + k, c.2 + up / 52.0)
+}
+
+/// Ground-plane point offset from `c` by screen pixels (`ox` right, `up`
+/// up on screen): the inverse of the ground projection, staying at `c`'s z.
+fn ground_pt(c: (f32, f32, f32), ox: f32, up: f32) -> (f32, f32, f32) {
+    let k = ox / 88.0;
+    let v = up / 48.4;
+    (c.0 + k - v, c.1 + k + v, c.2)
 }
 
 /// Flow tether on the floor from ward source to warded ally: dark edge, dashed

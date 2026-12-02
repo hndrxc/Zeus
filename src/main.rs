@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use engine::{
-    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, Phase, Vec2, CHAMBERS,
+    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, Vec2, CHAMBERS,
     HEAL_BETWEEN_CHAMBERS,
 };
 use settings::{Settings, SettingsStore};
@@ -83,6 +83,7 @@ struct Latch {
     strike: bool,
     cast: bool,
     dash: bool,
+    interact: bool,
 }
 
 struct Shell {
@@ -178,7 +179,10 @@ impl Shell {
     fn lose_focus(&mut self) {
         self.held = Held::default();
         self.latch = Latch::default();
-        if matches!(self.game.phase, Phase::Combat | Phase::Explore) {
+        if matches!(
+            self.game.phase,
+            Phase::Combat | Phase::Explore | Phase::Cleared
+        ) {
             self.paused = true;
         }
     }
@@ -214,7 +218,7 @@ impl Shell {
     }
 
     fn skip_drill(&mut self) {
-        if self.game.lesson.is_some() {
+        if self.game.lesson.is_some() && !self.game.in_detour() {
             self.game.skip_drill();
             self.latch = Latch::default();
             self.acc = 0.0;
@@ -281,7 +285,10 @@ impl Shell {
     }
 
     fn live(&self) -> bool {
-        matches!(self.game.phase, Phase::Combat | Phase::Explore) && !self.paused
+        matches!(
+            self.game.phase,
+            Phase::Combat | Phase::Explore | Phase::Cleared
+        ) && !self.paused
     }
 
     fn build_input(&self) -> Input {
@@ -319,6 +326,7 @@ impl Shell {
             strike: h.strike_key || h.lmb || self.latch.strike,
             cast: h.cast_key || h.rmb || self.latch.cast,
             dash: self.latch.dash,
+            interact: self.latch.interact,
         }
     }
 
@@ -372,26 +380,29 @@ impl Shell {
             "j" => {
                 self.held.strike_key = true;
                 self.keyboard_aim = true;
-                if fresh && self.live() {
+                if fresh && self.game.phase == Phase::Combat && !self.paused {
                     self.latch.strike = true;
                 }
             }
             "k" => {
                 self.held.cast_key = true;
                 self.keyboard_aim = true;
-                if fresh && self.live() {
+                if fresh && self.game.phase == Phase::Combat && !self.paused {
                     self.latch.cast = true;
                 }
             }
+            "e" if fresh && self.live() => self.latch.interact = true,
             "space" if fresh => match self.game.phase {
                 Phase::Ready => self.dispatch(false),
-                Phase::Combat | Phase::Explore if !self.paused => self.latch.dash = true,
+                Phase::Combat | Phase::Explore | Phase::Cleared if !self.paused => {
+                    self.latch.dash = true
+                }
                 _ => {}
             },
             "enter" if fresh => match self.game.phase {
                 Phase::Ready => self.dispatch(false),
                 Phase::Won | Phase::Lost => self.restart(false),
-                Phase::Combat | Phase::Explore if self.paused => self.resume(),
+                Phase::Combat | Phase::Explore | Phase::Cleared if self.paused => self.resume(),
                 _ => {}
             },
             "tab" if fresh && self.live() && self.game.phase == Phase::Combat => self.skip_drill(),
@@ -403,7 +414,10 @@ impl Shell {
             "escape" if fresh => {
                 if self.paused {
                     self.resume();
-                } else if matches!(self.game.phase, Phase::Combat | Phase::Explore) {
+                } else if matches!(
+                    self.game.phase,
+                    Phase::Combat | Phase::Explore | Phase::Cleared
+                ) {
                     self.held = Held::default();
                     self.latch = Latch::default();
                     self.paused = true;
@@ -453,11 +467,15 @@ impl Shell {
             match e.button {
                 MouseButton::Left => {
                     self.held.lmb = true;
-                    self.latch.strike = true;
+                    if self.game.phase == Phase::Combat {
+                        self.latch.strike = true;
+                    }
                 }
                 MouseButton::Right => {
                     self.held.rmb = true;
-                    self.latch.cast = true;
+                    if self.game.phase == Phase::Combat {
+                        self.latch.cast = true;
+                    }
                 }
                 _ => {}
             }
@@ -776,7 +794,10 @@ impl Render for Shell {
         let aim = match self.mouse {
             Some((mx, my))
                 if !self.keyboard_aim
-                    && matches!(self.game.phase, Phase::Combat | Phase::Explore)
+                    && matches!(
+                        self.game.phase,
+                        Phase::Combat | Phase::Explore | Phase::Cleared
+                    )
                     && mx >= m.bx
                     && mx <= m.bx + m.bw
                     && my >= m.by
@@ -839,7 +860,8 @@ impl Render for Shell {
             .children(self.hud_boss())
             .child(self.hud_top_right())
             .children(self.hud_drill(cx))
-            .children(self.hud_objective())
+            .children(self.hud_hall_card())
+            .children(self.hud_locked_prompt())
             .children(self.overlay(m, cx))
             .when(
                 self.settings.show_control_hints
@@ -1158,9 +1180,11 @@ impl Shell {
             match g.phase {
                 Phase::Ready => ("STANDBY", GLOW),
                 Phase::Explore => ("EN ROUTE", GLOW),
+                Phase::Combat if g.in_detour() => ("SIDE ENCOUNTER", BRASS),
                 Phase::Combat if g.lesson.is_some() => ("DRILL", GLOW),
                 Phase::Combat => ("UNDER TOW", WAX),
                 Phase::Choice => ("ENDORSEMENT DUE", BRASS),
+                Phase::Cleared => ("CLEARED", GLOW),
                 Phase::Won => ("DELIVERED", BRASS),
                 Phase::Lost => ("RETURNED", WAX),
             }
@@ -1178,6 +1202,15 @@ impl Shell {
             bays = bays.child(div().flex_1().h(px(3.0)).rounded(px(1.5)).bg(rgb(c)));
         }
 
+        let detour = g.in_detour();
+        let (loc_title, loc_sub) = if detour {
+            (g.detour_name(), "OPTIONAL STOP".to_string())
+        } else {
+            (
+                engine::chamber_name(ch),
+                format!("CH {}/{}", roman(ch.min(9)), roman(CHAMBERS)),
+            )
+        };
         let location_card = hud_card()
             .flex()
             .flex_col()
@@ -1206,18 +1239,11 @@ impl Shell {
                     .w_full()
                     .gap(px(12.0))
                     .child(
-                        serif(engine::chamber_name(ch), 17.0, PEARL)
+                        serif(loc_title, 17.0, PEARL)
                             .font_weight(FontWeight::BOLD)
                             .line_height(px(19.0)),
                     )
-                    .child(
-                        mono(
-                            format!("CH {}/{}", roman(ch.min(9)), roman(CHAMBERS)),
-                            10.0,
-                            BRASS,
-                        )
-                        .font_weight(FontWeight::BOLD),
-                    ),
+                    .child(mono(loc_sub, 10.0, BRASS).font_weight(FontWeight::BOLD)),
             )
             .child(bays);
 
@@ -1268,7 +1294,7 @@ impl Shell {
     /// from `Game::lesson`.
     fn hud_drill(&self, cx: &mut Context<Self>) -> Option<Div> {
         let lesson = self.game.lesson?;
-        if self.paused || self.game.phase != Phase::Combat {
+        if self.paused || self.game.phase != Phase::Combat || self.game.in_detour() {
             return None;
         }
         let (title, keys, detail): (&str, &[&str], &str) = match lesson {
@@ -1387,12 +1413,144 @@ impl Shell {
         )
     }
 
-    /// Bottom-centre objective while walking a hall. The full control hints
-    /// show on pause, as in a chamber.
-    fn hud_objective(&self) -> Option<Div> {
-        if self.paused || self.game.phase != Phase::Explore {
+    /// Bottom-centre hall card: the route objective while walking an explorable
+    /// hall (`Explore` or `Cleared`), plus the nearby door prompt when the
+    /// courier stands at a passage. The full control hints show on pause, as
+    /// in a chamber.
+    fn hud_hall_card(&self) -> Option<Div> {
+        if self.paused || !matches!(self.game.phase, Phase::Explore | Phase::Cleared) {
             return None;
         }
+        let g = &self.game;
+        let cleared = g.phase == Phase::Cleared;
+
+        let mut card = hud_card()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .max_w(px(480.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .border_color(rgb(TEAL_HI));
+
+        if cleared {
+            let (title, sub) = if g.in_detour() {
+                ("SIDE ENCOUNTER CLEARED", "THE OPTIONAL ROOM IS SORTED.")
+            } else {
+                ("DELIVERY CLEARED", "THE REQUIRED STOP IS SORTED.")
+            };
+            card = card
+                .child(mono(title, 9.0, GLOW).font_weight(FontWeight::BOLD))
+                .child(mono(sub, 11.0, PEARL));
+            // The return door is always open here; the onward door appears
+            // unless the courier is still inside the side room.
+            if let Some(r) = g.passages().find(|p| p.kind == PassageKind::Return) {
+                card = card.child(mono(format!("RETURN TO {}", r.destination), 11.0, PEARL));
+            }
+            if let Some(o) = g.passages().find(|p| p.kind == PassageKind::Onward) {
+                card = card.child(mono(format!("ONWARD TO {}", o.destination), 11.0, PEARL));
+            }
+        } else {
+            let line = match g.passages().find(|p| p.kind == PassageKind::Delivery) {
+                Some(d) => format!("Follow the hall to the {}.", d.destination),
+                None => "Follow the hall to the chamber door.".to_string(),
+            };
+            card = card
+                .child(mono("DELIVERY ROUTE", 9.0, GLOW).font_weight(FontWeight::BOLD))
+                .child(mono(line, 11.0, PEARL));
+            if let Some(d) = g
+                .passages()
+                .find(|p| p.kind == PassageKind::Detour && !p.cleared)
+            {
+                card = card.child(mono(
+                    format!(
+                        "AN OPTIONAL SIDE ENCOUNTER WAITS \u{00b7} {}",
+                        d.destination
+                    ),
+                    10.0,
+                    PEARL_DIM,
+                ));
+            }
+        }
+
+        // Nearby door prompt: the closest passage underfoot, locked or not.
+        if let Some(p) = g.passages().filter(|p| p.nearby).min_by(|a, b| {
+            let da = (a.position - g.player.pos).len_sq();
+            let db = (b.position - g.player.pos).len_sq();
+            da.total_cmp(&db)
+        }) {
+            if p.locked {
+                card = card.child(
+                    div()
+                        .mt(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(keycap("LOCKED"))
+                        .child(mono(p.destination, 11.0, PEARL_DIM)),
+                );
+            } else {
+                let verb = if (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour)
+                    && p.cleared
+                {
+                    "REVISIT"
+                } else if p.kind == PassageKind::Delivery {
+                    "ENTER"
+                } else if p.kind == PassageKind::Detour {
+                    "ENTER DETOUR"
+                } else if p.kind == PassageKind::Return {
+                    "RETURN"
+                } else {
+                    "CONTINUE"
+                };
+                let mut row = div()
+                    .mt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(keycap("E"))
+                    .child(
+                        mono(format!("{verb} {}", p.destination), 11.0, PEARL)
+                            .font_weight(FontWeight::BOLD),
+                    );
+                if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
+                    row = row.child(mono("CLEARED", 9.0, GLOW).font_weight(FontWeight::BOLD));
+                }
+                card = card.child(row);
+            }
+        }
+
+        Some(
+            div()
+                .absolute()
+                .bottom(px(14.0))
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(card),
+        )
+    }
+
+    /// Show the nearest locked threshold in combat, without competing with the drill.
+    fn hud_locked_prompt(&self) -> Option<Div> {
+        let g = &self.game;
+        if self.paused || g.phase != Phase::Combat || (g.lesson.is_some() && !g.in_detour()) {
+            return None;
+        }
+        let p = g
+            .passages()
+            .filter(|p| p.nearby && p.locked)
+            .min_by(|a, b| {
+                let da = (a.position - g.player.pos).len_sq();
+                let db = (b.position - g.player.pos).len_sq();
+                da.total_cmp(&db)
+            })?;
         Some(
             div()
                 .absolute()
@@ -1404,18 +1562,14 @@ impl Shell {
                 .child(
                     hud_card()
                         .flex()
-                        .flex_col()
+                        .flex_row()
                         .items_center()
-                        .gap(px(4.0))
-                        .px(px(18.0))
-                        .py(px(8.0))
-                        .child(mono("DELIVERY ROUTE", 9.0, GLOW).font_weight(FontWeight::BOLD))
-                        .child(mono("Follow the hall to the chamber door.", 11.0, PEARL))
-                        .child(mono(
-                            "SPACE DASHES · STRIKE AND CAST AT THE CHAMBER",
-                            9.0,
-                            PEARL_DIM,
-                        )),
+                        .gap(px(6.0))
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .border_color(rgb(TEAL_HI))
+                        .child(keycap("LOCKED"))
+                        .child(mono(p.destination, 11.0, PEARL_DIM)),
                 ),
         )
     }
@@ -1680,7 +1834,7 @@ impl Shell {
             }
             Phase::Won => Some(self.end_card(true, cx)),
             Phase::Lost => Some(self.end_card(false, cx)),
-            Phase::Combat | Phase::Explore => None,
+            Phase::Combat | Phase::Explore | Phase::Cleared => None,
         }
     }
 
