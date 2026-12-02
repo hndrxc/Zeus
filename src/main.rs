@@ -48,6 +48,13 @@ const STEP: f32 = 1.0 / 60.0;
 const MAX_FRAME: f32 = 0.1;
 const MAX_STEPS_PER_TICK: u32 = 4;
 
+// ----------------------------------------------------------------- window ---
+/// Nominal 16:9 native test-window client (fallback when display info is
+/// unavailable, and the shell's initial modeled viewport).
+const DEFAULT_CLIENT: (f32, f32) = (1280.0, 720.0);
+/// Largest exact 16:9 client the shell opens on a capable display.
+const MAX_CLIENT: (f32, f32) = (1920.0, 1080.0);
+
 #[derive(Clone, Copy)]
 struct Metrics {
     bx: f32,
@@ -218,7 +225,7 @@ impl Shell {
             keyboard_aim: false,
             paused: false,
             acc: 0.0,
-            viewport: (1280.0, 800.0),
+            viewport: DEFAULT_CLIENT,
             boons: Vec::new(),
             drilled: false,
             settings_store,
@@ -367,7 +374,7 @@ impl Shell {
         let aim = match self.mouse {
             Some((mx, my)) if !self.keyboard_aim => {
                 let m = metrics(self.viewport.0, self.viewport.1);
-                scene::screen_to_world(mx - m.bx, my - m.by, m.bw, m.bh, self.game.camera)
+                scene::screen_to_world(mx - m.bx, my - m.by, m.bw, m.bh, &self.game)
             }
             _ => {
                 let f = if len > 0.0 {
@@ -870,7 +877,7 @@ impl Render for Shell {
                     my - m.by,
                     m.bw,
                     m.bh,
-                    self.game.camera,
+                    &self.game,
                 ))
             }
             _ => None,
@@ -2184,12 +2191,30 @@ fn main() {
         let (win_w, win_h, origin) = match cx.primary_display() {
             Some(display) => {
                 let db = display.bounds();
-                let w = (f32::from(db.size.width) - 48.0).clamp(0.0, 1920.0);
-                let h = (f32::from(db.size.height) - 150.0).clamp(0.0, 1200.0);
-                let (w, h) = (
-                    w.max(820.0).min(f32::from(db.size.width)),
-                    h.max(560.0).min(f32::from(db.size.height)),
-                );
+                // Reserve the same conservative margins as before: GPUI exposes only
+                // full display bounds, so keep clear of taskbar and window chrome.
+                let avail_w = f32::from(db.size.width) - 48.0;
+                let avail_h = f32::from(db.size.height) - 150.0;
+                let max_w = avail_w.min(MAX_CLIENT.0);
+                let max_h = avail_h.min(MAX_CLIENT.1);
+                // Largest exact 16:9 client (integer 16x9 units) that fits both caps.
+                let units = (max_w / 16.0).min(max_h / 9.0).floor();
+                let (w, h) = (16.0 * units, 9.0 * units);
+                let (w, h) = if w >= 820.0 && h >= 560.0 {
+                    (w, h)
+                } else {
+                    // Too small for a 16:9 client at the 820x560 HUD minimum: keep
+                    // legacy sizing, clamped to that minimum and shrink-to-fit.
+                    let w = avail_w
+                        .clamp(0.0, 1920.0)
+                        .max(820.0)
+                        .min(f32::from(db.size.width));
+                    let h = avail_h
+                        .clamp(0.0, 1200.0)
+                        .max(560.0)
+                        .min(f32::from(db.size.height));
+                    (w, h)
+                };
                 // Client origin: centered horizontally, vertically centered in the area above
                 // a ~64px taskbar reserve, leaving room for the title bar above the client.
                 let x = f32::from(db.origin.x) + (f32::from(db.size.width) - w) / 2.0;
@@ -2197,7 +2222,7 @@ fn main() {
                 let y = f32::from(db.origin.y) + ((usable_h - h) / 2.0 + 16.0).max(32.0);
                 (w, h, Some(gpui::point(px(x), px(y))))
             }
-            None => (1280.0, 800.0, None),
+            None => (DEFAULT_CLIENT.0, DEFAULT_CLIENT.1, None),
         };
         let bounds = match origin {
             Some(o) => Bounds::new(o, size(px(win_w), px(win_h))),

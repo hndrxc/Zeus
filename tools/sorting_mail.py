@@ -80,7 +80,7 @@ def _flat_matte(name, value):
 
 def foreground(plate, output):
     """Keep the beauty untouched. Sample coverage, never RGB, from the matte."""
-    w, h = 900*SS, 600*SS
+    w, h = PLATE_W * PLATE_SS, PLATE_H * PLATE_SS
     beauty = oiio.ImageBuf(str(plate))
     spec = beauty.spec()
     if (spec.width, spec.height, spec.nchannels) != (w, h, 3):
@@ -109,15 +109,16 @@ def foreground(plate, output):
     ys, xs = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
     if not ys.size:
         raise ValueError("Sorting foreground has no visible mail covers")
-    # Two *input* pixels of safety on each side; whole design-pixel placement.
-    left, top = max(0, (xs[0]-2)//SS), max(0, (ys[0]-2)//SS)
-    right, bottom = min(w//SS, (xs[-1]+3+SS-1)//SS), min(h//SS, (ys[-1]+3+SS-1)//SS)
-    x0, x1, y0, y1 = left*SS, right*SS, top*SS, bottom*SS
-    rgba = np.empty((y1-y0, x1-x0, 4), dtype=np.uint8)
+    # Two *input* pixels of safety on each side; whole plate-design-pixel placement.
+    left, top = max(0, (xs[0] - 2) // PLATE_SS), max(0, (ys[0] - 2) // PLATE_SS)
+    right, bottom = (min(w // PLATE_SS, (xs[-1] + 3 + PLATE_SS - 1) // PLATE_SS),
+                     min(h // PLATE_SS, (ys[-1] + 3 + PLATE_SS - 1) // PLATE_SS))
+    x0, x1, y0, y1 = left * PLATE_SS, right * PLATE_SS, top * PLATE_SS, bottom * PLATE_SS
+    rgba = np.empty((y1 - y0, x1 - x0, 4), dtype=np.uint8)
     rgba[..., :3] = beauty.get_pixels("uint8", oiio.ROI(x0, x1, y0, y1, 0, 1, 0, 3))
     rgba[..., 3] = mask[y0:y1, x0:x1]
     png = str(output / "foreground.png")
-    spec = oiio.ImageSpec(int(x1-x0), int(y1-y0), 4, "uint8")
+    spec = oiio.ImageSpec(int(x1 - x0), int(y1 - y0), 4, "uint8")
     # RGB is already the straight, encoded plate even at alpha zero. Do not
     # let the PNG writer divide it by alpha on the way out.
     spec.attribute("oiio:UnassociatedAlpha", 1)
@@ -125,25 +126,47 @@ def foreground(plate, output):
     writer = oiio.ImageOutput.create(png)
     if not writer.open(png, spec) or not writer.write_image(rgba) or not writer.close():
         raise OSError(f"{png}: {writer.geterror()}")
-    rect = f"{left} {top} {right-left} {bottom-top}"
+    # Old-board-relative design rect: subtract the centred plate lead-in.
+    rect = f"{left - BOARD_L} {top - BOARD_T} {right - left} {bottom - top}"
     (output / "foreground.rect").write_text(rect + "\n", encoding="ascii")
     print(f"WROTE {png} registered rect {rect}")
     return mask
 
 
-def _check_reset(frame, mask):
+def _check_footprint(mask, frame, pos):
+    """True when the whole sprite footprint at world `pos` is behind solid cover."""
     alpha = oiio.ImageBuf(str(frame)).get_pixels("uint8")[..., 3]
     rows, cols = np.nonzero(alpha)
     if not rows.size:
         raise ValueError(f"{frame}: empty dispatch bundle")
-    u, v = _design_xy(-.85, 4.70, .28, 450, 308)
-    x, y = (u - ANCHOR[0])*SS, (v - ANCHOR[1])*SS
+    x, y, z = pos
+    u, v = _design_xy(x, y, z, 450, 308)
+    # Old board rect -> plate pixels (2x): add the centred plate lead-in.
+    bx = (u + BOARD_L) * PLATE_SS
+    by = (v + BOARD_T) * PLATE_SS
+    # Frame pixels are authored at 3x; map them onto the 2x plate grid.
+    step = PLATE_SS / SS
+    off = np.round((cols - ANCHOR[0] * SS) * step).astype(int)
+    ofy = np.round((rows - ANCHOR[1] * SS) * step).astype(int)
     # Include both taps of the fractional placement at the hidden loop seam.
-    for iy in {math.floor(y), math.ceil(y)}:
-        for ix in {math.floor(x), math.ceil(x)}:
-            if not np.all(mask[iy+rows, ix+cols] == 255):
-                raise ValueError("Mail reset at (-.85, 4.70, .28) shows through the intake")
-    print("Sorting reset: full sprite footprint behind solid intake")
+    for iy in {math.floor(by), math.ceil(by)}:
+        for ix in {math.floor(bx), math.ceil(bx)}:
+            X, Y = ix + off, iy + ofy
+            inb = (X >= 0) & (Y >= 0) & (X < mask.shape[1]) & (Y < mask.shape[0])
+            if inb.all() and np.all(mask[Y, X] == 255):
+                return True
+    return False
+
+
+def _check_reset(mask, output):
+    """The hidden wrap must sit fully behind solid cover at both ends of the
+    lane: the intake start pose and the dispatch exit pose, which the larger
+    plate now shows where it used to be offscreen."""
+    if not _check_footprint(mask, output / "0.png", (-.85, 4.70, .28)):
+        raise ValueError("Mail reset at (-.85, 4.70, .28) shows through the intake")
+    if not _check_footprint(mask, output / "4.png", (-4.70, -6.00, .28)):
+        raise ValueError("Mail reset at (-4.70, -6.00, .28) shows through the outlet")
+    print("Sorting reset: intake and outlet footprints sit behind solid covers")
 
 
 def bake(engine, plate):
@@ -159,5 +182,4 @@ def bake(engine, plate):
         bundle.rotation_euler.z = math.pi + i*math.pi/8
         frame = output / f"{i}.png"
         render(str(frame))
-        if i == 0:
-            _check_reset(frame, mask)
+    _check_reset(mask, output)

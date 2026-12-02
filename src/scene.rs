@@ -1,9 +1,10 @@
 //! Scene presentation: the Blender-baked arena, depth-sorted sprites, and
 //! GPUI-painted telegraphs, shadows, particles and aiming aids.
 //!
-//! Design space is 900x600 and is fitted (uniformly, centred) into the given
-//! viewport. `render` and `screen_to_world` share `Fit` so projection and its
-//! inverse can never drift apart.
+//! Halls fit the 900x600 design space (uniformly, centred) into the viewport;
+//! chambers draw an overscan plate so the board fills any viewport aspect.
+//! `render` and `screen_to_world` share `Fit` so projection and its inverse
+//! can never drift apart.
 
 use std::f32::consts::{PI, TAU};
 use std::sync::{
@@ -25,6 +26,13 @@ use crate::floor::{floor_for, Block, Floor};
 
 const DESIGN_W: f32 = 900.0;
 const DESIGN_H: f32 = 600.0;
+// The chamber plate: an overscan bake covering any viewport aspect. It is
+// 1800x1320 design px (baked at 2x), offset from the old 900x600 board by
+// (-450,-360): world origin (450, 308) sits at plate (900, 668).
+const PLATE_W: f32 = 1800.0;
+const PLATE_H: f32 = 1320.0;
+const PLATE_OX: f32 = -450.0;
+const PLATE_OY: f32 = -360.0;
 /// Sprite sheets are 256x256 with the foot pixel at (128,176); one sprite
 /// pixel equals one design pixel (62.225 px/unit / sqrt2 = 44 px per axis unit).
 const SPRITE: f32 = 256.0;
@@ -150,8 +158,11 @@ fn col(hex: u32, a: f32) -> Hsla {
     c
 }
 
-/// Uniform fit of the 900x600 design space into the viewport, with the
-/// camera point `cam` (world) held at the centre of the design view.
+// Uniform fit of the design space into the viewport, with the camera point
+// `cam` (world) held at the centre of the design view. Halls use the
+// 900x600 board scale; chambers keep the same contained scale while the
+// overscan plate still covers the viewport, and zoom to fill it only at
+// extreme aspects (wider than 3:1 or taller than 15:22).
 #[derive(Clone, Copy)]
 struct Fit {
     s: f32,
@@ -161,8 +172,25 @@ struct Fit {
 }
 
 impl Fit {
+    /// Hall fit: uniform contained scale of the 900x600 design space.
     fn new(width: f32, height: f32, cam: Vec2) -> Self {
         let s = (width / DESIGN_W).min(height / DESIGN_H).max(0.0001);
+        Fit {
+            s,
+            ox: (width - DESIGN_W * s) * 0.5,
+            oy: (height - DESIGN_H * s) * 0.5,
+            cam,
+        }
+    }
+
+    /// Chamber fit: the contained scale while the plate covers the viewport,
+    /// otherwise the smallest scale at which the plate spans it edge-to-edge.
+    fn chamber(width: f32, height: f32, cam: Vec2) -> Self {
+        let s = (width / DESIGN_W)
+            .min(height / DESIGN_H)
+            .max(width / PLATE_W)
+            .max(height / PLATE_H)
+            .max(0.0001);
         Fit {
             s,
             ox: (width - DESIGN_W * s) * 0.5,
@@ -189,8 +217,19 @@ impl Fit {
 }
 
 /// Inverse of the ground projection (z = 0) for the same fit as `render`.
-pub fn screen_to_world(x: f32, y: f32, width: f32, height: f32, camera: Vec2) -> Vec2 {
-    Fit::new(width, height, camera).unproject(x, y)
+pub fn screen_to_world(x: f32, y: f32, width: f32, height: f32, world: &Game) -> Vec2 {
+    fit_for(width, height, world).unproject(x, y)
+}
+
+/// The fit `render` uses for a game state: halls project the 900x600 board,
+/// chambers the overscan plate. Selection mirrors `scene`'s `in_hall` so
+/// input keeps the same fit without touching hall art.
+fn fit_for(width: f32, height: f32, world: &Game) -> Fit {
+    if world.floor().is_some() {
+        Fit::new(width, height, world.camera)
+    } else {
+        Fit::chamber(width, height, world.camera)
+    }
 }
 
 // ------------------------------------------------------------------ halls ---
@@ -674,45 +713,6 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     };
     let t = snap.time;
     let hero = snap.hero;
-
-    // Soften the outer edges of the baked 900x600 plate into the abyss background
-    // so full-screen viewports of any aspect ratio blend without a seam.
-    let feather_x = 28.0;
-    let feather_y = 18.0;
-    let edge = gpui::linear_color_stop(col(INK, 1.0), 0.0);
-    let clear = gpui::linear_color_stop(col(INK, 0.0), 1.0);
-    if !snap.hall && fit.ox > 0.0 {
-        pen.rect(
-            0.0,
-            0.0,
-            feather_x,
-            DESIGN_H,
-            gpui::linear_gradient(90.0, edge, clear),
-        );
-        pen.rect(
-            DESIGN_W - feather_x,
-            0.0,
-            feather_x,
-            DESIGN_H,
-            gpui::linear_gradient(270.0, edge, clear),
-        );
-    }
-    if !snap.hall && fit.oy > 0.0 {
-        pen.rect(
-            0.0,
-            0.0,
-            DESIGN_W,
-            feather_y,
-            gpui::linear_gradient(180.0, edge, clear),
-        );
-        pen.rect(
-            0.0,
-            DESIGN_H - feather_y,
-            DESIGN_W,
-            feather_y,
-            gpui::linear_gradient(0.0, edge, clear),
-        );
-    }
 
     // Contact shadows (the sprites carry none).
     pen.shadow(hero.pos, 0.46, 1.0);
@@ -1725,7 +1725,7 @@ fn mail_state(elapsed: f32) -> Option<(Vec2, usize)> {
 
 /// Board-local rect for a mail sprite whose bottom centre (design 24, 34)
 /// sits at world `pos` raised to the roller height; (0, 0) is the top-left
-/// of the fitted 900x600 board.
+/// of the fitted 900x600 board. Place it shifted by the fit's origin.
 fn mail_sprite_rect(fit: Fit, pos: Vec2) -> (f32, f32, f32, f32) {
     let (fx, fy) = fit.project(pos.x, pos.y, MAIL_Z);
     let s = fit.s;
@@ -1741,15 +1741,16 @@ fn mail_sprite(fit: Fit, image: Arc<Image>, pos: Vec2) -> gpui::Img {
     let (left, top, w, h) = mail_sprite_rect(fit, pos);
     img(image)
         .absolute()
-        .left(px(left))
-        .top(px(top))
+        .left(px(fit.ox + left))
+        .top(px(fit.oy + top))
         .w(px(w))
         .h(px(h))
         .object_fit(ObjectFit::Fill)
 }
 
 /// Board-local rect for the baked foreground crop, taken from
-/// `foreground.rect`; (0, 0) is the top-left of the fitted board.
+/// `foreground.rect`; (0, 0) is the top-left of the fitted board. Place it
+/// shifted by the fit's origin.
 fn mail_foreground_rect(fit: Fit) -> (f32, f32, f32, f32) {
     let (l, t, w, h) = *MAIL_FOREGROUND_RECT;
     (l * fit.s, t * fit.s, w * fit.s, h * fit.s)
@@ -1759,8 +1760,8 @@ fn mail_foreground(fit: Fit) -> gpui::Img {
     let (left, top, w, h) = mail_foreground_rect(fit);
     img(MAIL_FOREGROUND_IMG.clone())
         .absolute()
-        .left(px(left))
-        .top(px(top))
+        .left(px(fit.ox + left))
+        .top(px(fit.oy + top))
         .w(px(w))
         .h(px(h))
         .object_fit(ObjectFit::Fill)
@@ -1790,7 +1791,7 @@ pub fn render(
     height: f32,
     sorting_mail: Option<f32>,
 ) -> Div {
-    let fit = Fit::new(width, height, world.camera);
+    let fit = fit_for(width, height, world);
     let time = world.time;
     let hero = Hero {
         pos: world.player.pos,
@@ -1911,10 +1912,10 @@ pub fn render(
             root = root.child(
                 img(arena_image(world.chamber))
                     .absolute()
-                    .left(px(fit.ox))
-                    .top(px(fit.oy))
-                    .w(px(DESIGN_W * fit.s))
-                    .h(px(DESIGN_H * fit.s))
+                    .left(px(fit.ox + PLATE_OX * fit.s))
+                    .top(px(fit.oy + PLATE_OY * fit.s))
+                    .w(px(PLATE_W * fit.s))
+                    .h(px(PLATE_H * fit.s))
                     .object_fit(ObjectFit::Fill),
             );
             // The next hall if there is one, else the next arena (in the last
@@ -1945,20 +1946,11 @@ pub fn render(
 
     // The travelling sack rides behind every gameplay element and marker: the
     // baked near-side shells are redrawn over it, and the depth-sorted actors
-    // and telegraphs paint on top of both. The board clip hides the exit.
+    // and telegraphs paint on top of both. The shared viewport clip trims
+    // them; no board-sized box clips the lane.
     if let Some((pos, frame)) = sorting_mail.and_then(mail_state) {
-        // The sack and its baked foreground live in a board-sized viewport,
-        // so neither bleeds past the fitted board into the letterbox.
-        let mut board = div()
-            .absolute()
-            .left(px(fit.ox))
-            .top(px(fit.oy))
-            .w(px(DESIGN_W * fit.s))
-            .h(px(DESIGN_H * fit.s))
-            .overflow_hidden();
-        board = board.child(mail_sprite(fit, (*MAIL_FRAMES[frame]).clone(), pos));
-        board = board.child(mail_foreground(fit));
-        root = root.child(board);
+        root = root.child(mail_sprite(fit, (*MAIL_FRAMES[frame]).clone(), pos));
+        root = root.child(mail_foreground(fit));
     }
     root = root.child(
         canvas(
@@ -2829,7 +2821,7 @@ mod tests {
     const VIEWPORTS: [(f32, f32); 5] = [
         (820.0, 560.0),
         (900.0, 600.0),
-        (1280.0, 800.0),
+        (1280.0, 720.0),
         (1920.0, 1080.0),
         (700.0, 1400.0),
     ];
@@ -2843,21 +2835,37 @@ mod tests {
 
     #[test]
     fn unprojection_inverts_projection_for_every_camera_and_viewport() {
+        let mut hall = Game::new(3);
+        hall.start();
+        let mut chamber = Game::quiet_arena(4);
         for (w, h) in VIEWPORTS {
             for cam in CAMERAS {
-                let fit = Fit::new(w, h, cam);
-                for p in [
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(3.5, -2.0),
-                    Vec2::new(-8.0, 11.0),
-                    Vec2::new(25.0, 30.0),
+                hall.camera = cam;
+                chamber.camera = cam;
+                for (g, want) in [
+                    (&hall, Fit::new(w, h, cam)),
+                    (&chamber, Fit::chamber(w, h, cam)),
                 ] {
-                    let (sx, sy) = fit.project(p.x, p.y, 0.0);
-                    let back = screen_to_world(sx, sy, w, h, cam);
+                    let fit = fit_for(w, h, g);
                     assert!(
-                        (back.x - p.x).abs() < 1e-3 && (back.y - p.y).abs() < 1e-3,
-                        "{w}x{h} camera {cam:?}: {p:?} came back as {back:?}"
+                        (fit.s - want.s).abs() < 1e-6
+                            && (fit.ox - want.ox).abs() < 1e-4
+                            && (fit.oy - want.oy).abs() < 1e-4,
+                        "selector mismatch at {w}x{h} camera {cam:?}"
                     );
+                    for p in [
+                        Vec2::new(0.0, 0.0),
+                        Vec2::new(3.5, -2.0),
+                        Vec2::new(-8.0, 11.0),
+                        Vec2::new(25.0, 30.0),
+                    ] {
+                        let (sx, sy) = fit.project(p.x, p.y, 0.0);
+                        let back = screen_to_world(sx, sy, w, h, g);
+                        assert!(
+                            (back.x - p.x).abs() < 1e-3 && (back.y - p.y).abs() < 1e-3,
+                            "{w}x{h} camera {cam:?}: {p:?} came back as {back:?}"
+                        );
+                    }
                 }
             }
         }
@@ -2916,14 +2924,64 @@ mod tests {
 
     #[test]
     fn cursor_over_a_floor_point_aims_at_it_after_the_camera_moves() {
+        let mut g = Game::new(3);
+        g.start();
         let floor = floor_for(1).expect("hall");
         let target = floor.bounds_max;
         for (w, h) in VIEWPORTS {
             for cam in CAMERAS {
-                let fit = Fit::new(w, h, cam);
+                g.camera = cam;
+                let fit = fit_for(w, h, &g);
                 let (sx, sy) = fit.project(target.x, target.y, 0.0);
-                let aim = screen_to_world(sx, sy, w, h, cam);
+                let aim = screen_to_world(sx, sy, w, h, &g);
                 assert!((aim.x - target.x).abs() < 1e-3 && (aim.y - target.y).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// The chamber plate spans the whole viewport at standard, ultrawide and
+    /// tall aspects, every reachable floor corner stays on screen, and mouse
+    /// aiming roundtrips exactly under the same fit `render` uses.
+    #[test]
+    fn chamber_plate_covers_the_viewport_and_the_whole_arena_at_extreme_aspects() {
+        let g = Game::quiet_arena(7);
+        let m = ARENA - COURIER_RADIUS;
+        for (w, h) in [
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (3840.0, 1080.0), // 32:9
+            (720.0, 1280.0),  // 9:16
+        ] {
+            let fit = fit_for(w, h, &g);
+            let left = fit.ox + PLATE_OX * fit.s;
+            let top = fit.oy + PLATE_OY * fit.s;
+            assert!(
+                left <= 0.01 && top <= 0.01,
+                "plate leaks at {w}x{h}: left {left}, top {top}"
+            );
+            assert!(
+                left + PLATE_W * fit.s >= w - 0.01 && top + PLATE_H * fit.s >= h - 0.01,
+                "plate falls short at {w}x{h}"
+            );
+            for p in [
+                Vec2::new(-m, -m),
+                Vec2::new(m, -m),
+                Vec2::new(m, m),
+                Vec2::new(-m, m),
+            ] {
+                let (sx, sy) = fit.project(p.x, p.y, 0.0);
+                assert!(
+                    sx >= -0.01 && sx <= w + 0.01 && sy >= -0.01 && sy <= h + 0.01,
+                    "arena corner {p:?} off-screen at {w}x{h}: ({sx}, {sy})"
+                );
+            }
+            for p in [Vec2::ZERO, Vec2::new(2.0, 1.5), Vec2::new(-2.0, -1.5)] {
+                let (sx, sy) = fit.project(p.x, p.y, 0.0);
+                let back = screen_to_world(sx, sy, w, h, &g);
+                assert!(
+                    (back.x - p.x).abs() < 1e-3 && (back.y - p.y).abs() < 1e-3,
+                    "roundtrip at {w}x{h}: {p:?} came back as {back:?}"
+                );
             }
         }
     }

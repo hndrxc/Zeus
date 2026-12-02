@@ -7,7 +7,9 @@ Usage (from repo root):
 --only sorting_mail uses the registered Sorting Floor plate to rebuild the five
 mail views and foreground. --only arena refreshes the plates and mail together.
 
-The arena is framed in a 900x600 layout with ground origin (450,308).
+The arena plate is an 1800x1320 design overscan baked at 2x: the old
+900x600 board sits centred on it with its top-left at (450,360), so the
+ground origin (450,308) lands at plate design (900,668). Mail frames stay 3x.
 Sprites use a 256x256 layout with foot anchor (128,176). SS controls output
 pixels per layout pixel; the orthographic projection uses PX layout pixels per unit.
 """
@@ -23,8 +25,12 @@ PREVIEW = os.path.join(ROOT, "target", "art_preview")
 ZOOM = 1
 # Preserve the cardinal file indices, then add the four intervening views.
 VIEW_ANGLES = (0, 90, 180, 270, 45, 135, 225, 315)
-# Output pixels per design unit: the scene lays out in a 900x600 design space and
-# stretches it to the window (and to HiDPI), so assets are baked well above 1x.
+# Output pixels per design unit. Sprites and mail frames are 3x (SS); the
+# chamber plates are 2x (PLATE_SS) of their 1800x1320 design overscan.
+PLATE_W, PLATE_H = 1800, 1320
+PLATE_SS = 2
+BOARD_L, BOARD_T = 450, 360  # old 900x600 board's top-left in plate design px
+PLATE_OX, PLATE_OY = 900, 668  # world origin in plate design px
 SS = 3
 PX = 62.225
 S2 = math.sqrt(2.0)
@@ -582,7 +588,7 @@ def arena_sorting(M, rnd):
 
     path = [(-.42, 4.70, 0, 1)]
     path.extend(elbow(math.pi * (.5 + i / 20)) for i in range(11))
-    path.append((-4.70, -6.24, -1, 0))
+    path.append((-4.70, -6.66, -1, 0))
 
     def runner(lo, hi, bottom, top, material, name):
         bm = bmesh.new()
@@ -619,10 +625,10 @@ def arena_sorting(M, rnd):
         roller(cx + .18 * (i+1), 4.70, 0, 1, i)
     for i in range(6):
         roller(*elbow(math.pi * (.5 + i / 10)), i+7)
-    for i in range(55):
+    for i in range(60):
         roller(-4.70, cy - .18*(i+1), -1, 0, i+3)
 
-    for y in (3.48, 1.08, -1.43, -3.80, -5.28):
+    for y in (3.48, 1.08, -1.43, -3.80, -5.28, -6.55):
         box((-4.70, y, -.035), (.49, .14, .18), blackiron, bev=.016, name="Bearing saddle")
         beam((-4.70, y, -.12), (-5.09, y, -.76), .062, M["rust"], seg=8, name="Bed stay")
 
@@ -710,8 +716,10 @@ def arena_sorting(M, rnd):
     slumped_letter(-5.19, 1.90, .266, .34)
 
     # A long delivery trunk rather than an end stop: crossed joint at y=-5.08,
-    # with enough casing beyond the crop to lose the whole travelling item.
-    hood(left_lane, 4.75, 6.23, "Dispatch outlet")
+    # with enough casing beyond the crop to lose the whole travelling item. The
+    # plate overscan shows the dispatch mouth, so the hood runs past the exit
+    # pose (-4.70, -6.00) until the last frame's whole footprint is inside.
+    hood(left_lane, 4.75, 6.63, "Dispatch outlet")
     cuff = box((-4.70, -5.08, .654), (.387, .082, .027), blackiron,
                bev=.009, name="Dispatch outlet lap")
     cuff["mail_occluder"] = True
@@ -859,12 +867,19 @@ def arena_backdrop(M, rnd, chamber):
     nt = wm.node_tree
     nt.nodes.clear()
     tc = nt.nodes.new("ShaderNodeTexCoord")
+    mapn = nt.nodes.new("ShaderNodeVectorMath")
+    mapn.operation = "MULTIPLY_ADD"
+    # Renormalise Window coords into the original 900x600 frame so the glow
+    # stays registered to the board when the plate grows to 1800x1320.
+    mapn.inputs[1].default_value = (PLATE_W / 900, PLATE_H / 600, 1)
+    mapn.inputs[2].default_value = (BOARD_L / -900, BOARD_T / -600, 0)
+    nt.links.new(tc.outputs["Window"], mapn.inputs[0])
     sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-    nt.links.new(tc.outputs["Window"], sep.inputs[0])
+    nt.links.new(mapn.outputs[0], sep.inputs[0])
     vm = nt.nodes.new("ShaderNodeVectorMath")
     vm.operation = "DISTANCE"
     vm.inputs[1].default_value = (0.5, 0.45, 0)
-    nt.links.new(tc.outputs["Window"], vm.inputs[0])
+    nt.links.new(mapn.outputs[0], vm.inputs[0])
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     ramp.color_ramp.elements[0].position = 0.0
     ramp.color_ramp.elements[0].color = (0.010, 0.060, 0.070, 1)
@@ -1414,7 +1429,8 @@ def render(path):
 def arena_scene(engine):
     fresh()
     M = P()
-    setup(900 * SS, 600 * SS, 900 / PX, 8 * SS, False, engine, samples=64)
+    setup(PLATE_W * PLATE_SS, PLATE_H * PLATE_SS, PLATE_W / PX,
+          8 * PLATE_SS, False, engine, samples=64)
     return M
 
 
@@ -1425,7 +1441,8 @@ def _arena_registration(chamber):
               (4.05, 4.05, 0), (4.05, -4.05, 0),
               (3.95, -4.20, -.03), (4.20, -3.95, -.03),
               (4.09, -3.95 + (S2 - 1) * .11, -.93), (0, 0, 1))
-    return _check_registration(f"arena/{chamber}", points, 900, 600, 450, 308)
+    return _check_registration(f"arena/{chamber}", points, PLATE_W, PLATE_H,
+                               PLATE_OX, PLATE_OY)
 
 
 def bake_arena(engine, mail_only=False):
