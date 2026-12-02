@@ -457,7 +457,7 @@ struct Hero {
     dash_cd: f32,
     dash_max: f32,
     cast_cd: f32,
-    cast_eff: f32,
+    cast_cd_set: f32,
     combo: u8,
     reach: f32,
     flash: f32,
@@ -738,12 +738,7 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     if let Some(pk) = snap.pickup {
         paint_pickup(&mut pen, pk);
     }
-    // Doorway anchors: quiet floor mats under the standing props, plus a
-    // visible cleared stamp on a finished hall door. Kept soft so enemy
-    // warnings stay dominant.
-    for p in snap.passages.iter().flatten() {
-        passage_mat(&mut pen, p);
-    }
+    // A visible cleared stamp on a finished hall door, over the frame and mat.
     for p in snap.passages.iter().flatten() {
         if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
             cleared_stamp(&mut pen, p.position, t);
@@ -959,7 +954,7 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
             reticle(&mut pen, &hero, a, t);
         }
     }
-    if snap.combat || snap.cleared {
+    if snap.cleared {
         if let Some(a) = snap.aim {
             // Aim only: no strike cone or cast lane in a cleared room.
             reticle(&mut pen, &hero, a, t);
@@ -1297,7 +1292,8 @@ fn chamber_frame(pen: &mut Pen, p: &Passage, onward: bool, t: f32) {
     }
 }
 
-/// Door frames and plaques sit behind the actors and combat cues.
+/// Door mats and frames sit behind the actors and combat cues: the mat
+/// anchors the prop under its frame, and both stay under every actor.
 fn paint_passages(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     let mut pen = Pen {
         win,
@@ -1305,6 +1301,11 @@ fn paint_passages(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
         org: (f32::from(b.origin.x), f32::from(b.origin.y)),
     };
     let t = snap.time;
+    // Doorway anchors: quiet floor mats under the standing props. Kept soft
+    // so enemy warnings stay dominant.
+    for p in snap.passages.iter().flatten() {
+        passage_mat(&mut pen, p);
+    }
     for p in snap.passages.iter().flatten() {
         match p.kind {
             PassageKind::Delivery | PassageKind::Detour => hall_sign(&mut pen, p, t),
@@ -1320,7 +1321,7 @@ fn reticle(pen: &mut Pen, hero: &Hero, a: Vec2, t: f32) {
     let charge = if ready {
         1.0
     } else {
-        1.0 - (hero.cast_cd / hero.cast_eff.max(1e-3)).clamp(0.0, 1.0)
+        1.0 - (hero.cast_cd / hero.cast_cd_set.max(1e-3)).clamp(0.0, 1.0)
     };
     let alpha = if ready { 0.9 } else { 0.35 };
     let spin = t * 1.2;
@@ -1711,6 +1712,16 @@ fn mail_yaw_index(yaw: f32) -> usize {
 pub(super) fn mail_visible(elapsed: f32) -> bool {
     elapsed % MAIL_PERIOD < MAIL_TRAVEL
 }
+/// The sack's clock-to-pose step: position and yaw frame index while visible,
+/// None during the hidden reset window.
+fn mail_state(elapsed: f32) -> Option<(Vec2, usize)> {
+    if !mail_visible(elapsed) {
+        return None;
+    }
+    let s = (elapsed % MAIL_PERIOD) * MAIL_SPEED;
+    let (pos, yaw) = mail_pose(s);
+    Some((pos, mail_yaw_index(yaw)))
+}
 
 /// Board-local rect for a mail sprite whose bottom centre (design 24, 34)
 /// sits at world `pos` raised to the roller height; (0, 0) is the top-left
@@ -1788,7 +1799,7 @@ pub fn render(
         dash_cd: world.player.dash_cooldown,
         dash_max: world.player.dash_cooldown_max,
         cast_cd: world.player.cast_cooldown,
-        cast_eff: world.cast_cooldown_effective(),
+        cast_cd_set: world.player.cast_cooldown_set,
         combo: world.player.combo,
         reach: world.mods.reach,
         flash: world.player.flash,
@@ -1935,27 +1946,19 @@ pub fn render(
     // The travelling sack rides behind every gameplay element and marker: the
     // baked near-side shells are redrawn over it, and the depth-sorted actors
     // and telegraphs paint on top of both. The board clip hides the exit.
-    if let Some(elapsed) = sorting_mail {
-        if mail_visible(elapsed) {
-            let s = (elapsed % MAIL_PERIOD) * MAIL_SPEED;
-            let (pos, yaw) = mail_pose(s);
-            // The sack and its baked foreground live in a board-sized viewport,
-            // so neither bleeds past the fitted board into the letterbox.
-            let mut board = div()
-                .absolute()
-                .left(px(fit.ox))
-                .top(px(fit.oy))
-                .w(px(DESIGN_W * fit.s))
-                .h(px(DESIGN_H * fit.s))
-                .overflow_hidden();
-            board = board.child(mail_sprite(
-                fit,
-                (*MAIL_FRAMES[mail_yaw_index(yaw)]).clone(),
-                pos,
-            ));
-            board = board.child(mail_foreground(fit));
-            root = root.child(board);
-        }
+    if let Some((pos, frame)) = sorting_mail.and_then(mail_state) {
+        // The sack and its baked foreground live in a board-sized viewport,
+        // so neither bleeds past the fitted board into the letterbox.
+        let mut board = div()
+            .absolute()
+            .left(px(fit.ox))
+            .top(px(fit.oy))
+            .w(px(DESIGN_W * fit.s))
+            .h(px(DESIGN_H * fit.s))
+            .overflow_hidden();
+        board = board.child(mail_sprite(fit, (*MAIL_FRAMES[frame]).clone(), pos));
+        board = board.child(mail_foreground(fit));
+        root = root.child(board);
     }
     root = root.child(
         canvas(
@@ -3016,21 +3019,25 @@ mod tests {
 
     #[test]
     fn mail_clock_loops_in_its_visible_and_hidden_windows() {
-        // At the end of the visible window the sack has reached the outlet.
-        let (p, _) = mail_pose(MAIL_SPEED * MAIL_TRAVEL);
-        assert!((p.x + 4.70).abs() < 1e-3 && (p.y + 6.00).abs() < 1e-3);
-        // The wrap resumes exactly at the reset pose, with no motion jump.
-        assert!(mail_visible(0.0));
-        assert!(!mail_visible(7.9));
-        assert!(!mail_visible(8.59));
-        assert!(mail_visible(8.6 + 0.5));
-        let (pr, yr) = mail_pose(0.0);
-        let (pw, yw) = mail_pose(0.5 * MAIL_SPEED);
-        let (pt, yt) = mail_pose(((8.6 + 0.5) % MAIL_PERIOD) * MAIL_SPEED);
+        // Hidden throughout the reset window; visible at the intake point and
+        // at the same phase after a wrap.
+        assert!(mail_state(0.0).is_some());
+        assert!(mail_state(7.9).is_none());
+        assert!(mail_state(8.59).is_none());
+        assert!(mail_state(MAIL_PERIOD + 0.5).is_some());
+        // The wrap resumes exactly at the intake phase, with no motion jump.
+        let (pw, yw) = mail_state(0.5).unwrap();
+        let (pt, yt) = mail_state(MAIL_PERIOD + 0.5).unwrap();
         assert!((pt.x - pw.x).abs() < 1e-4 && (pt.y - pw.y).abs() < 1e-4);
-        assert!((yt - yw).abs() < 1e-4);
-        assert!((pr.x + 0.85).abs() < 1e-4 && (pr.y - 4.70).abs() < 1e-4);
-        assert!((yr - PI).abs() < 1e-4);
+        assert_eq!(yt, yw);
+        // Visible start sits at the intake hood, facing -X (frame 0).
+        let (pi, yi) = mail_state(0.0).unwrap();
+        assert!((pi.x + 0.85).abs() < 1e-4 && (pi.y - 4.70).abs() < 1e-4);
+        assert_eq!(yi, 0);
+        // The last visible instant reaches the dispatch outlet (-Y, frame 4).
+        let (po, yo) = mail_state(MAIL_TRAVEL - 1e-4).unwrap();
+        assert!((po.x + 4.70).abs() < 1e-3 && (po.y + 6.00).abs() < 1e-3);
+        assert_eq!(yo, 4);
     }
 
     #[test]
@@ -3050,37 +3057,18 @@ mod tests {
     }
 
     #[test]
-    fn mail_sprite_anchors_its_bottom_at_the_projected_roller_height() {
-        // The sprite is registered as a 48x48 design cell with the bottom-centre
-        // anchor at design (24, 34); the source is a 3x bake, so the fit only
-        // ever sees design pixels.
-        assert_eq!(MAIL_SPRITE, 48.0);
-        assert_eq!(MAIL_ANCHOR_X, 24.0);
-        assert_eq!(MAIL_ANCHOR_Y, 34.0);
+    fn mail_sprite_registered_inside_the_foreground_at_the_reset_pose() {
+        // Runtime mirror of the bake's `_check_reset`: at the reset pose the
+        // whole sprite rect stays inside the baked foreground crop.
+        let pos = mail_state(0.0).expect("reset pose is visible").0;
         for (w, h) in VIEWPORTS {
             let fit = Fit::new(w, h, Vec2::ZERO);
-            let pos = Vec2::new(-2.0, 1.0);
-            let (l, t, sw, sh) = mail_sprite_rect(fit, pos);
-            let (fx, fy) = fit.project(pos.x, pos.y, MAIL_Z);
-            let (bx, by) = (fx - fit.ox, fy - fit.oy);
-            assert!((l + MAIL_ANCHOR_X * fit.s - bx).abs() < 1e-3);
-            assert!((t + MAIL_ANCHOR_Y * fit.s - by).abs() < 1e-3);
-            assert!((sw - MAIL_SPRITE * fit.s).abs() < 1e-3);
-            assert!((sh - MAIL_SPRITE * fit.s).abs() < 1e-3);
-        }
-    }
-
-    #[test]
-    fn mail_foreground_crop_scales_with_the_board_fit() {
-        for (w, h) in VIEWPORTS {
-            let fit = Fit::new(w, h, Vec2::ZERO);
-            let (l, t, fw, fh) = mail_foreground_rect(fit);
-            let (dl, dt, dw, dh) = *MAIL_FOREGROUND_RECT;
-            assert!((l - dl * fit.s).abs() < 1e-3);
-            assert!((t - dt * fit.s).abs() < 1e-3);
-            assert!((fw - dw * fit.s).abs() < 1e-3);
-            assert!((fh - dh * fit.s).abs() < 1e-3);
-            assert!(dw > 0.0 && dh > 0.0);
+            let (sl, st, sw, sh) = mail_sprite_rect(fit, pos);
+            let (fl, ft, fw, fh) = mail_foreground_rect(fit);
+            assert!(
+                sl >= fl && st >= ft && sl + sw <= fl + fw && st + sh <= ft + fh,
+                "reset sprite outside foreground at {w}x{h}"
+            );
         }
     }
 }

@@ -21,7 +21,7 @@ use gpui::{
 
 use engine::{
     Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, PickupKind,
-    Vec2, CHAMBERS, HEAL_BETWEEN_CHAMBERS,
+    Vec2, CAST_CHARGE_MULT, CAST_CHARGE_SECONDS, CHAMBERS, HEAL_BETWEEN_CHAMBERS,
 };
 use settings::{Settings, SettingsStore};
 
@@ -47,10 +47,6 @@ const SERIF: &str = "Georgia";
 const STEP: f32 = 1.0 / 60.0;
 const MAX_FRAME: f32 = 0.1;
 const MAX_STEPS_PER_TICK: u32 = 4;
-// Cast-charge boost: duration in active simulation seconds and its cooldown
-// multiplier (mirrors the engine's constants).
-const CAST_BOOST_SECONDS: f32 = 20.0;
-const CAST_BOOST_MULT: f32 = 0.65;
 
 #[derive(Clone, Copy)]
 struct Metrics {
@@ -1062,7 +1058,7 @@ impl Shell {
         let dash_ready = p.dash_cooldown <= 0.0;
         let cast_ready = p.cast_cooldown <= 0.0;
         let dash_frac = frac(p.dash_cooldown, p.dash_cooldown_max);
-        let cast_frac = frac(p.cast_cooldown, p.cast_cooldown_max);
+        let cast_frac = frac(p.cast_cooldown, p.cast_cooldown_set);
         let cd_text = |cd: f32| {
             if cd <= 0.0 {
                 "READY".to_string()
@@ -1176,7 +1172,7 @@ impl Shell {
             // Cast-charge boost: remaining simulation seconds and a depleting
             // gauge, only while the boost is actually active.
             .when(charge > 0.0, |hud| {
-                let frac = (charge / CAST_BOOST_SECONDS).clamp(0.0, 1.0);
+                let frac = (charge / CAST_CHARGE_SECONDS).clamp(0.0, 1.0);
                 hud.child(
                     hud_card()
                         .flex()
@@ -1205,17 +1201,12 @@ impl Shell {
             // Collection cue: brief notice straight from the engine while a
             // pickup was just taken. No status when nothing was collected.
             .when(cue.is_some(), |hud| {
-                let p = &self.game.player;
                 let (title, sub) = match cue.unwrap() {
-                    PickupKind::FirstAid => {
-                        // Capped at max hull: the full +30 wasn't granted.
-                        let capped = p.hp >= p.max_hp;
-                        (
-                            "FIRST AID",
-                            if capped { "HULL REPAIRED" } else { "+30 HULL" },
-                        )
-                    }
-                    PickupKind::CastSpeed => ("CAST BOOST", "FASTER CASTS"),
+                    PickupKind::FirstAid => (
+                        "FIRST AID",
+                        format!("+{:.0} HULL", self.game.first_aid_healed()),
+                    ),
+                    PickupKind::CastSpeed => ("CAST BOOST", "FASTER CASTS".to_string()),
                 };
                 hud.child(
                     hud_card()
@@ -1710,7 +1701,7 @@ impl Shell {
 
     /// Bottom-center HUD: subtle BotW-style control button prompts.
     fn hud_bottom_controls(&self) -> Div {
-        let hall = self.game.phase == Phase::Explore;
+        let hall = matches!(self.game.phase, Phase::Explore | Phase::Cleared);
         div()
             .absolute()
             .bottom(px(14.0))
@@ -1738,7 +1729,8 @@ impl Shell {
                     })
                     .child(control_hint("SPACE", "Dash"))
                     .child(control_hint("ESC", "Pause"))
-                    .when(hall, |row| {
+                    .when(hall, |row| row.child(control_hint("E", "Doors")))
+                    .when(self.game.phase == Phase::Explore, |row| {
                         row.child(mono("STRIKE AND CAST BEGIN AT THE CHAMBER", 9.0, PEARL_DIM))
                     }),
             )
@@ -1787,7 +1779,7 @@ impl Shell {
                 panel = panel.child(mono(
                     format!(
                         "CAST CHARGE ACTIVE \u{00b7} {:.0}% COOLDOWN \u{00b7} {:.1}s REMAINING",
-                        CAST_BOOST_MULT * 100.0,
+                        CAST_CHARGE_MULT * 100.0,
                         charge
                     ),
                     10.0,
