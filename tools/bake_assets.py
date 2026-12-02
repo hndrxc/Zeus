@@ -473,7 +473,7 @@ def arena_sorting(M, rnd):
         cyl((x, y, 0.02), 0.03, 0.006, M["wax"], rot=(0, 0, a), seg=10, smooth=False)
 
     # ---------------- back-left rack (x<-4.3) : sorting pigeonholes
-    rx = -4.85
+    rx = -5.50
     box((rx - 0.05, -0.8, 1.45), (0.5, 4.2, 2.9), M["black"], bev=0.04, name="rack_back")
     ys = [-2.9 + i * 0.6 for i in range(8)]
     for zi in range(0, 7):
@@ -487,7 +487,8 @@ def arena_sorting(M, rnd):
         for zi in range(6):
             if rnd.random() < 0.6:
                 a = rnd.uniform(-0.2, 0.2)
-                box((rx + 0.2, ys[yi] + 0.3, 0.35 + zi * 0.42 + 0.17), (0.2, 0.3, 0.26), M["paper"], rot=(0, 0, a), name="mail")
+                if (yi, zi) != (6, 0):  # Receiving pocket of the diverter.
+                    box((rx + 0.2, ys[yi] + 0.3, 0.35 + zi * 0.42 + 0.17), (0.2, 0.3, 0.26), M["paper"], rot=(0, 0, a), name="mail")
             if rnd.random() < 0.18:
                 box((rx + 0.4, ys[yi] + 0.3, 0.35 + zi * 0.42 + 0.36), (0.04, 0.12, 0.03), rnd.choice([M["amber_l"], M["cyan_l"], M["red_l"]]), name="led")
     box((rx + 0.38, -0.8, 3.0), (0.1, 4.2, 0.22), M["brass"], name="rack_head")
@@ -497,7 +498,7 @@ def arena_sorting(M, rnd):
         box((rx + 0.1, y, -0.2), (0.4, 0.198, 0.5), M["rust"], name="leg")
 
     # ---------------- back-right chute machine (y>4.3)
-    my = 4.95
+    my = 5.55
     box((-1.2, my, 1.1), (4.2, 1.1, 2.2), M["teal_d"], bev=0.06, name="machine")
     box((-1.2, my - 0.57, 1.5), (3.8, 0.06, 0.9), M["black"], name="panel")
     # chute mouths
@@ -514,13 +515,156 @@ def arena_sorting(M, rnd):
     # hopper
     cyl((-1.2, my, 2.55), 0.9, 0.7, M["brass"], r2=0.35, seg=4, rot=(0, 0, math.pi / 4), smooth=False)
     cyl((-1.2, my, 3.1), 0.4, 0.5, M["copper"], seg=16)
-    # Keep the conveyor against the chute, outside the reachable floor.
-    belt_y = my - 0.65
-    box((-1.2, belt_y, 0.12), (4.0, 0.28, 0.16), M["steel"], name="belt")
-    for t in range(15):
-        box((-3.0 + t * 0.28, belt_y, 0.2195), (0.05, 0.26, 0.041), M["black"], name="slat")
-    for t in range(3):
-        box((-2.4 + t * 1.3, belt_y, 0.32), (0.3, 0.2, 0.1), M["paper"], rot=(0, 0, 0.2 * t), name="parcel")
+    # The sack rides the crowns at .28: start under the hood (-.85, 4.70),
+    # travel -X to the elbow, then -Y until (-4.70, -6.00), outside the plate.
+    enamel = mat("sort pressure enamel", (.023, .105, .108), metal=.34, rough=.39, coat=.32)
+    bronze = mat("sort rubbed bronze", (.39, .246, .113), metal=.77, rough=.43)
+    blackiron = mat("sort blackened iron", (.030, .049, .051), metal=.66, rough=.54)
+    damp = mat("sort tide-stained stock", (.31, .254, .167), rough=.86)
+    fold = mat("sort damp flap", (.46, .378, .238), rough=.77)
+    axle_z, radius = .222, .058
+    cx, cy, bend = -4.15, 4.15, .55
+    # A continuous trough, not intersecting straight bars at the bend. Each
+    # station includes the outward normal so the idlers fan about one centre.
+    def elbow(a):
+        nx, ny = math.cos(a), math.sin(a)
+        return cx + bend * nx, cy + bend * ny, nx, ny
+
+    path = [(-.42, 4.70, 0, 1)]
+    path.extend(elbow(math.pi * (.5 + i / 20)) for i in range(11))
+    path.append((-4.70, -6.24, -1, 0))
+
+    def runner(lo, hi, bottom, top, material, name):
+        bm = bmesh.new()
+        prev = None
+        for x, y, nx, ny in path:
+            row = [bm.verts.new((x + nx * w, y + ny * w, h))
+                   for w, h in ((lo, bottom), (hi, bottom), (hi, top), (lo, top))]
+            if prev is None:
+                bm.faces.new(row)
+            else:
+                for k in range(4):
+                    bm.faces.new((prev[k-1], prev[k], row[k], row[k-1]))
+            prev = row
+        bm.faces.new(prev)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        new_obj(bm, name, (0, 0, 0), (0, 0, 0), material)
+
+    runner(-.202, .202, .053, .168, blackiron, "Sorter drive bed")
+    for edge in (-.209, .209):
+        runner(edge-.019, edge+.019, .088, .246, enamel, "Sorter bearing rail")
+
+    def roller(x, y, nx, ny, i):
+        # The rubbed sleeve migrates along the shafts; avoid two dotted gold
+        # outlines. Only the pressure side of the bend has consecutive bright ends.
+        def shaft(a, b, r, metal, name):
+            beam((x+nx*a, y+ny*a, axle_z), (x+nx*b, y+ny*b, axle_z),
+                 r, metal, seg=12, name=name)
+        shaft(-.199, .199, radius, M["steel"] if i % 7 in (1, 2, 5) else blackiron, "Roller")
+        if i % 7 in (0, 1, 4):
+            side = -1 if i % 7 == 4 else 1
+            shaft(side*.130, side*.192, radius+.002, bronze, "Burnished roller shoulder")
+
+    for i in range(17):
+        roller(cx + .18 * (i+1), 4.70, 0, 1, i)
+    for i in range(6):
+        roller(*elbow(math.pi * (.5 + i / 10)), i+7)
+    for i in range(55):
+        roller(-4.70, cy - .18*(i+1), -1, 0, i+3)
+
+    for y in (3.48, 1.08, -1.43, -3.80, -5.28):
+        box((-4.70, y, -.035), (.49, .14, .18), blackiron, bev=.016, name="Bearing saddle")
+        beam((-4.70, y, -.12), (-5.09, y, -.76), .062, M["rust"], seg=8, name="Bed stay")
+
+    # Short folded shells open transverse to the lane. Separate the far-side
+    # supports from the roof and near skirt: only the latter cover a moving sack.
+    def hood(at, start, end, name):
+        def casting(a, b, crown, near, bottom, metal, part):
+            # Local s is down-line; +w faces the camera on both runs.
+            profile = [(-near, crown-.083), (-near+.085, crown), (near-.080, crown),
+                       (near, crown-.095), (near, bottom), (near-.047, bottom+.012),
+                       (near-.047, crown-.113), (near-.105, crown-.050),
+                       (-near+.103, crown-.050), (-near+.022, crown-.123)]
+            bm = bmesh.new()
+            rings = [[bm.verts.new(at(s, w, h)) for w, h in profile] for s in (a, b)]
+            for row in rings:
+                bm.faces.new(row)
+            for k in range(len(profile)):
+                bm.faces.new((rings[0][k-1], rings[0][k], rings[1][k], rings[1][k-1]))
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+            obj = new_obj(bm, name+" "+part, (0, 0, 0), (0, 0, 0), metal)
+            obj["mail_occluder"] = True
+        casting(start, end, .646, .274, .206, enamel, "pressure shell")
+        for s in (start+.039, end-.039):
+            casting(s-.025, s+.025, .659, .289, .198, bronze, "crimp")
+            beam(at(s, -.253, .150), at(s, -.253, .561), .035, blackiron,
+                 seg=8, name=name+" rear stay")
+
+    # Intake is fed across the front of the existing A–Z cabinet. The shelf
+    # at +X is a queue, beyond both the hidden reset and the moving lane.
+    hood(lambda s, w, z: (-s, 4.70-w, z), .37, 1.26, "Intake")
+    box((-.78, 4.990, .408), (.64, .35, .427), M["teal_d"], bev=.035, name="Hopper takeoff")
+    box((.182, 4.806, .216), (1.09, .458, .10), blackiron, bev=.024, name="Queue shelf")
+    for x, y, a, h in ((-.13, 4.78, .09, .088), (.32, 4.82, -.13, .114)):
+        parcel = box((x, y, .266+h/2), (.306, .200, h), fold,
+                     rot=(0, 0, a), bev=.022, name="Queued packet")
+        box((x, y, parcel.location.z+.003), (.054, .205, h+.009), M["teal_d"],
+            rot=(0, 0, a), bev=.009, name="Webbing")
+
+    left_lane = lambda s, w, z: (-4.70+w, -s, z)
+    hood(left_lane, -1.18, -.46, "Pigeonhole diverter")
+    # Spout pitched into the first open cubby above the lowest shelf. This
+    # side discharge is separate from the straight-through passage below it.
+    a, b = Vector((-4.85, .80, .463)), Vector((-5.27, 1.006, .398))
+    spout = box((a+b)/2, ((b-a).length, .257, .039), bronze, name="Gravity branch")
+    spout.rotation_euler = (b-a).to_track_quat("X", "Z").to_euler()
+    side = Vector(((b-a).y, -(b-a).x, 0)).normalized() * .123
+    for lip in (side, -side):
+        rise = Vector((0, 0, .032))
+        beam(a+lip+rise, b+lip+rise, .024, enamel, seg=10, name="Branch flange")
+
+    # Coupling sweats onto a catch shelf beside the rack, outside the line.
+    # Dark concentric packing and one pendant drop connect stain and wet paper.
+    seam_x, seam_y = -5.22, 1.78
+    beam((seam_x, 1.17, .736), (seam_x, 2.17, .736), .068, blackiron, name="Return main")
+    for y in (seam_y-.052, seam_y+.048):
+        cyl((seam_x, y, .736), .106, .075, bronze, rot=(math.pi/2, 0, 0),
+            seg=12, smooth=False, name="Packed coupling")
+    water = mat("sort wet oxide", (.070, .142, .125), metal=.40, rough=.18)
+    beam((seam_x, seam_y, .676), (seam_x+.009, seam_y, .539), .018, water, seg=8, name="Seep")
+    sph((seam_x+.009, seam_y, .527), .027, water, scale=(.78, .78, 1.45), seg=10, name="Drip")
+    box((seam_x, 1.78, .208), (.52, 1.00, .065), enamel, bev=.022, name="Catch tray")
+    box((seam_x+.238, 1.78, .266), (.046, .985, .070), bronze, bev=.014, name="Tray sill")
+    sph((seam_x, seam_y, .247), .16, water, scale=(.83, 1.40, .038), seg=16, name="Tide pool")
+
+    def slumped_letter(x, y, z, angle):
+        # Four folds meet below one curled corner. Real dark cut edges and a
+        # lighter triangular flap read without a separate decal over wet paper.
+        bm = bmesh.new()
+        corners = [(-.159,-.104,.043), (.158,-.103,.008), (.161,.106,.034), (-.16,.111,.014)]
+        top = [bm.verts.new(p) for p in corners]
+        foot = [bm.verts.new((u, v, h-.024)) for u, v, h in corners]
+        tip = bm.verts.new((.027, -.053, .014))
+        for k in range(4):
+            f = bm.faces.new((top[k-1], top[k], tip))
+            f.material_index = 1 if k == 3 else 0
+            bm.faces.new((foot[k-1], foot[k], top[k], top[k-1]))
+        bm.faces.new(foot)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        obj = new_obj(bm, "Dead mail in drip tray", (x, y, z), (0, 0, angle), damp)
+        obj.data.materials.append(fold)
+
+    # The shelf cantilevers off the last rack standard, below the wet stock.
+    beam((-5.42, 1.21, -.14), (-5.23, 2.14, .177), .045, blackiron, seg=8, name="Tray knee")
+    slumped_letter(-5.23, 1.69, .253, -.25)
+    slumped_letter(-5.19, 1.90, .266, .34)
+
+    # A long delivery trunk rather than an end stop: crossed joint at y=-5.08,
+    # with enough casing beyond the crop to lose the whole travelling item.
+    hood(left_lane, 4.75, 6.23, "Dispatch outlet")
+    cuff = box((-4.70, -5.08, .654), (.387, .082, .027), blackiron,
+               bev=.009, name="Dispatch outlet lap")
+    cuff["mail_occluder"] = True
     # pneumatic tubes
     for k, (z, yo) in enumerate(((2.3, 0.0), (2.0, 0.0), (2.6, 0.0))):
         beam((-3.3 + 0.3 * k, my + 0.1, z + 0.6), (1.3 - 0.2 * k, my + 0.1, z + 0.6), 0.1, M["copper"])
@@ -528,7 +672,7 @@ def arena_sorting(M, rnd):
             cyl((-3.0 + t * 0.8 + 0.2 * k, my + 0.1, z + 0.6), 0.14, 0.07, M["brass"], rot=(0, math.pi / 2, 0), seg=14)
 
     # asymmetrical pipe ruins along back-left
-    px = -4.4
+    px = -5.66
     beam((px, 3.8, 0.0), (px, 3.8, 3.4), 0.18, M["copper"])
     beam((px, 3.1, 0.0), (px, 3.1, 2.2), 0.12, M["steel"])
     sph((px, 3.1, 2.25), 0.14, M["steel"])
@@ -542,8 +686,7 @@ def arena_sorting(M, rnd):
     beam((px, -3.5, 2.8), (px - 0.4, -3.9, 3.1), 0.15, M["steel"])  # torn pipe end hanging out
     # leaning wreck pipe
     beam((px - 0.2, -3.9, 0.0), (px - 0.9, -3.4, 1.7), 0.2, M["rust"])
-    for z in (0.8, 1.3):
-        pass
+    beam((px, 3.8, 1.5), (px+.29, 3.8, 1.5), .072, M["rust"], name="Gauge socket")
     # gauge on pipe
     cyl((px + 0.3, 3.8, 1.5), 0.2, 0.06, M["dial"], rot=(0, math.pi / 2, 0))
     torus((px + 0.34, 3.8, 1.5), 0.2, 0.03, M["brass"], rot=(0, math.pi / 2, 0), maj=24, mnr=6)
@@ -558,18 +701,19 @@ def arena_sorting(M, rnd):
     cyl((4.2, 4.9, 1.4), 0.28, 2.8, M["steel"], seg=16)
     cyl((4.2, 4.9, 2.9), 0.1, 0.5, M["rust"], r2=0.3, rot=(0.3, 0.1, 0))
     # corner pillar (back corner)
-    box((-4.55, 4.55, 1.4), (0.6, 0.6, 2.8), M["teal_d"], bev=0.05, name="pillar")
+    box((-5.45, 5.38, 1.4), (0.6, 0.6, 2.8), M["teal_d"], bev=0.05, name="pillar")
     for z in (0.3, 1.2, 2.2):
-        box((-4.55, 4.55, z), (0.7, 0.7, 0.1), M["brass"], name="pillar_band")
-    sph((-4.55, 4.55, 3.0), 0.22, M["gold_l"])
+        box((-5.45, 5.38, z), (0.7, 0.7, 0.1), M["brass_d"], name="pillar_band")
+    sph((-5.45, 5.38, 3.0), 0.22, M["gold_l"])
     # lamps
-    for (x, y) in ((-4.6, -3.2), (-4.6, 2.0), (3.6, 4.6)):
-        beam((x, y, 0), (x, y, 1.6), 0.05, M["steel"])
-        sph((x, y, 1.7), 0.14, M["amber_l"])
-        light("POINT", (x + 0.3, y, 2.6), 25, (1.0, 0.55, 0.2), 0.3)
-    # glow lights near machinery
-    light("POINT", (-1.2, 3.6, 2.6), 40, (1.0, 0.55, 0.2), 0.4)
-    light("POINT", (-4.0, -0.8, 3.2), 35, (0.3, 0.9, 1.0), 0.4)
+    for x, y, power in ((-5.49, -3.24, 12), (-5.69, 2.32, 17), (3.6, 4.86, 20)):
+        beam((x, y, -.06), (x, y, 1.52), .05, blackiron, name="Service lamp standard")
+        cyl((x, y, 1.55), .13, .11, bronze, seg=12, name="Lamp boot")
+        sph((x, y, 1.67), .125, M["dim_b"], scale=(.87,.87,1.20), seg=16, name="Service glass")
+        cyl((x, y, 1.805), .15, .064, enamel, r2=.092, seg=12, name="Lamp cap")
+        light("POINT", (x+.17, y, 1.77), power, (.82, .70, .48), .42)
+    light("POINT", (-1.65, 4.97, 2.45), 28, (1.0, 0.64, 0.37), .55)
+    light("POINT", (-5.02, .26, 2.87), 21, (0.43, 0.76, 0.79), .62)
 
     # low front-edge props (keep <=0.25 tall, outside arena)
     for k, y in enumerate((-3.2, -1.0, 1.4, 3.3)):
@@ -581,6 +725,25 @@ def arena_sorting(M, rnd):
     # chain between low posts (front)
     for k in range(10):
         box((-3.3 + k * 0.28, -4.5, 0.17 - 0.03 * math.sin(k / 9 * math.pi) * 2), (0.1, 0.03, 0.03), M["steel"], name="chain")
+
+    # A slice of the next aisle, not a second landmark. Two low receiving
+    # pockets beneath the same black rollers; the rest leaves the right crop.
+    fx, lo, hi = 9.18, -.74, 2.43
+    mid = (lo+hi)/2
+    box((fx, mid, .074), (.68, hi-lo, .094), blackiron, bev=.020, name="Near sorting bench")
+    for x in (fx-.325, fx+.325):
+        box((x, mid, .119), (.054, hi-lo+.018, .128), M["teal_d"], bev=.013, name="Near bearing rail")
+    for k in range(15):
+        y = lo+.12+k*.208
+        beam((fx-.304,y,.151), (fx+.304,y,.151), .065, blackiron, seg=12, name="Near iron roller")
+        if k % 6 in (1, 4):
+            beam((fx+.204,y,.151), (fx+.286,y,.151), .067, bronze, seg=12, name="Near worn shoulder")
+    box((fx-.267, mid, -.277), (.091, hi-lo, .596), blackiron, name="Pocket backs")
+    box((fx, mid, -.564), (.669, hi-lo-.014, .086), M["teal_d"], bev=.016, name="Pocket sill")
+    for y in (lo+.045, lo+.94, lo+1.92, hi-.041):
+        box((fx, y, -.26), (.657, .065, .605), M["teal_d"], bev=.019, name="Pressed cheek")
+    for y in (lo+.14, lo+1.98):
+        box((fx+.19, y, -1.18), (.204, .199, 1.20), blackiron, bev=.022, name="Section foot")
 
 
 def arena_under(M):
