@@ -6,7 +6,10 @@
 //! inverse can never drift apart.
 
 use std::f32::consts::{PI, TAU};
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
+};
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,8 +18,8 @@ use gpui::{
 };
 
 use crate::engine::{
-    EffectKind, Enemy, EnemyKind, Game, Phase, Vec2, ARENA, ATT_CHARGE, ATT_FAN, ATT_RING,
-    ATT_SUMMON, SHOCKWAVE_BOLTS,
+    EffectKind, Enemy, EnemyKind, Game, Passage, PassageKind, Phase, Pickup, PickupKind, Vec2,
+    ARENA, ATT_CHARGE, ATT_FAN, ATT_RING, ATT_SUMMON, SHOCKWAVE_BOLTS,
 };
 use crate::floor::{floor_for, Block, Floor};
 
@@ -454,7 +457,7 @@ struct Hero {
     dash_cd: f32,
     dash_max: f32,
     cast_cd: f32,
-    cast_max: f32,
+    cast_cd_set: f32,
     combo: u8,
     reach: f32,
     flash: f32,
@@ -474,7 +477,13 @@ struct Snapshot {
     combat: bool,
     /// Walking a hall: no arena rim, water motes or combat cues.
     hall: bool,
+    /// Walking a cleared chamber: aim and walking remain, enemies do not.
+    cleared: bool,
+    /// Doorway props (at most two), straight from `Game::passages`.
+    passages: [Option<Passage>; 2],
     chamber: usize,
+    /// The collectible on the floor now, if any (`Game::pickup`).
+    pickup: Option<Pickup>,
     /// (source, target) indices into `foes`, straight from `Game::wards`.
     wards: Vec<(usize, usize)>,
 }
@@ -724,6 +733,17 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     for f in &snap.foes {
         pen.shadow(f.pos, f.kind.shadow(), 1.0);
     }
+    // The collectible on the floor: a flat silhouette painted under every
+    // actor and cue.
+    if let Some(pk) = snap.pickup {
+        paint_pickup(&mut pen, pk);
+    }
+    // A visible cleared stamp on a finished hall door, over the frame and mat.
+    for p in snap.passages.iter().flatten() {
+        if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
+            cleared_stamp(&mut pen, p.position, t);
+        }
+    }
 
     // Wave entry points: brass postmarks (never wax-red, which means "attack")
     // that close in as the clerk is about to surface, then hold under it while
@@ -934,8 +954,364 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
             reticle(&mut pen, &hero, a, t);
         }
     }
-    if snap.combat || snap.hall {
+    if snap.cleared {
+        if let Some(a) = snap.aim {
+            // Aim only: no strike cone or cast lane in a cleared room.
+            reticle(&mut pen, &hero, a, t);
+        }
+    }
+    if snap.combat || snap.hall || snap.cleared {
         dash_ring(&mut pen, &hero);
+    }
+}
+
+// ------------------------------------------------------------ pickups ---
+
+/// A collectible on the floor: a flat, static silhouette that never moves
+/// and never resembles an aim reticle, a cast lane or a projectile.
+/// - First aid is a teal-rimmed pouch with a pearl plus.
+/// - Cast speed is a brass post envelope with a pearl flap and offset speed
+///   streaks.
+/// Both are drawn about the pickup's ground anchor in design px, so they
+/// scale with the viewport like every other floor mark.
+fn paint_pickup(pen: &mut Pen, pk: Pickup) {
+    let base = (pk.pos.x, pk.pos.y, 0.0);
+    // Ground halo so the mark separates from the busy hall floor.
+    pen.disc(pk.pos.x, pk.pos.y, 0.0, 30.0, col(INK, 0.24));
+    match pk.kind {
+        PickupKind::FirstAid => {
+            // Teal pouch with a pearl cross.
+            let pouch = [
+                ground_pt(base, -17.0, -13.0),
+                ground_pt(base, 17.0, -13.0),
+                ground_pt(base, 17.0, 13.0),
+                ground_pt(base, -17.0, 13.0),
+            ];
+            pen.path(
+                &pouch,
+                true,
+                Some(col(TEAL, 0.95)),
+                Some((1.8, col(TEAL_DEEP, 1.0))),
+            );
+            let panel = [
+                ground_pt(base, -13.0, -9.0),
+                ground_pt(base, 13.0, -9.0),
+                ground_pt(base, 13.0, 9.0),
+                ground_pt(base, -13.0, 9.0),
+            ];
+            pen.path(&panel, true, Some(col(INK, 0.88)), None);
+            let cross_v = [
+                ground_pt(base, -2.5, -8.0),
+                ground_pt(base, 2.5, -8.0),
+                ground_pt(base, 2.5, 8.0),
+                ground_pt(base, -2.5, 8.0),
+            ];
+            pen.path(&cross_v, true, Some(col(PEARL, 1.0)), None);
+            let cross_h = [
+                ground_pt(base, -8.0, -2.5),
+                ground_pt(base, 8.0, -2.5),
+                ground_pt(base, 8.0, 2.5),
+                ground_pt(base, -8.0, 2.5),
+            ];
+            pen.path(&cross_h, true, Some(col(PEARL, 1.0)), None);
+        }
+        PickupKind::CastSpeed => {
+            // Brass envelope with a pearl flap and short streak dashes.
+            let env = [
+                ground_pt(base, -20.0, -12.0),
+                ground_pt(base, 20.0, -12.0),
+                ground_pt(base, 20.0, 12.0),
+                ground_pt(base, -20.0, 12.0),
+            ];
+            pen.path(
+                &env,
+                true,
+                Some(col(BRASS, 0.95)),
+                Some((1.8, col(INK, 0.9))),
+            );
+            let flap = [
+                ground_pt(base, -18.0, -10.0),
+                ground_pt(base, 0.0, 6.0),
+                ground_pt(base, 18.0, -10.0),
+            ];
+            pen.path(&flap, false, None, Some((2.0, col(PEARL, 1.0))));
+            pen.line(
+                ground_pt(base, 23.0, -8.0),
+                ground_pt(base, 31.0, -12.0),
+                2.0,
+                col(PEARL, 0.85),
+            );
+            pen.line(
+                ground_pt(base, 23.0, -2.0),
+                ground_pt(base, 31.0, -6.0),
+                2.0,
+                col(PEARL, 0.7),
+            );
+            pen.line(
+                ground_pt(base, 23.0, 4.0),
+                ground_pt(base, 30.0, 1.0),
+                2.0,
+                col(PEARL, 0.55),
+            );
+        }
+    }
+}
+// -------------------------------------------------------------- passages ---
+
+/// Contact mat for a doorway prop: quiet floor anchor under the standing sign
+/// or frame.
+fn passage_mat(pen: &mut Pen, p: &Passage) {
+    pen.arc(
+        p.position,
+        0.0,
+        0.55,
+        0.0,
+        TAU,
+        0.0,
+        Some(col(INK, 0.20)),
+        Some((1.0, col(INK, 0.30))),
+    );
+    pen.arc(
+        p.position,
+        0.0,
+        0.28,
+        0.0,
+        TAU,
+        0.0,
+        Some(col(INK, 0.24)),
+        None,
+    );
+}
+
+/// Unmistakable cleared marker: a brass postmark stamp on the hall floor in
+/// front of the hall door, with a pearl check core.
+fn cleared_stamp(pen: &mut Pen, pos: Vec2, t: f32) {
+    let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+    let r = 28.0 + 2.5 * pulse;
+    pen.disc(pos.x, pos.y, 0.0, r, col(BRASS, 0.55));
+    pen.disc(pos.x, pos.y, 0.0, r * 0.66, col(INK, 0.8));
+    let base = (pos.x, pos.y, 0.0);
+    for i in 0..10u32 {
+        let a = i as f32 / 10.0 * TAU + hash01(i + 231) * 0.25;
+        let r0 = r * 0.72;
+        let r1 = r * (0.92 + 0.08 * pulse);
+        let (ca, sa) = (a.cos(), a.sin());
+        pen.line(
+            ground_pt(base, ca * r0, sa * r0),
+            ground_pt(base, ca * r1, sa * r1),
+            1.6,
+            col(BRASS, 0.9),
+        );
+    }
+    let check = [
+        ground_pt(base, -15.0, 8.0),
+        ground_pt(base, -4.0, -4.0),
+        ground_pt(base, 15.0, 2.0),
+    ];
+    pen.path(&check, false, None, Some((2.6, col(PEARL, 1.0))));
+}
+
+/// Corners of a screen-aligned plate: `w` design px wide, `h` tall, bottom
+/// edge at height `z0`, centred horizontally on the ground anchor `c`.
+fn plate(c: Vec2, z0: f32, w: f32, h: f32) -> [(f32, f32, f32); 4] {
+    let k = w / 176.0;
+    let dz = h / 52.0;
+    [
+        (c.x - k, c.y - k, z0),
+        (c.x + k, c.y + k, z0),
+        (c.x + k, c.y + k, z0 + dz),
+        (c.x - k, c.y - k, z0 + dz),
+    ]
+}
+
+/// Fill a plate with a dark under-stroke and a bright rim.
+fn plate_face(pen: &mut Pen, pts: &[(f32, f32, f32); 4], fill: Hsla, edge: Hsla, edge_w: f32) {
+    pen.path(pts, true, None, Some((edge_w + 1.8, col(INK, 0.9))));
+    pen.path(pts, true, Some(fill), Some((edge_w, edge)));
+}
+
+/// Stroke screen-aligned polylines: each mark is a list of (right, up)
+/// design-px offsets from `base`.
+fn screen_marks(pen: &mut Pen, base: (f32, f32, f32), marks: &[&[(f32, f32)]], w: f32, c: Hsla) {
+    let mut pts = [(0.0, 0.0, 0.0); 18];
+    for m in marks {
+        debug_assert!(m.len() <= pts.len());
+        for (i, &(r, u)) in m.iter().enumerate() {
+            pts[i] = ward_pt(base, r, u);
+        }
+        pen.path(&pts[..m.len()], false, None, Some((w, c)));
+    }
+}
+
+/// A plaque above a hall threshold. The required room has an envelope plate,
+/// the optional room a diamond. Cleared plaques have a brass rim.
+fn hall_sign(pen: &mut Pen, p: &Passage, t: f32) {
+    let c = Vec2::new(p.position.x, p.position.y + 0.28);
+    let k = if p.nearby { 1.0 } else { 0.82 };
+    let accent = if p.cleared { BRASS } else { TEAL };
+    let hue = if p.kind == PassageKind::Delivery {
+        3
+    } else {
+        7
+    };
+    let glow = 0.85 + 0.1 * (t * 3.0 + hash01(hue)).sin();
+    let w = 52.0 * k;
+    let h = 34.0 * k;
+    let z0 = 2.24;
+    let base = (c.x, c.y, z0 + h / 104.0);
+    let face = col(TEAL_DEEP, 0.96 * k);
+    let rim = col(accent, glow * k);
+    if p.kind == PassageKind::Delivery {
+        let pts = plate(c, z0, w, h);
+        plate_face(pen, &pts, face, rim, 2.0);
+        let env: [&[(f32, f32)]; 2] = [
+            &[
+                (-w * 0.26, -h * 0.16),
+                (w * 0.26, -h * 0.16),
+                (w * 0.26, h * 0.18),
+                (-w * 0.26, h * 0.18),
+                (-w * 0.26, -h * 0.16),
+            ],
+            &[(-w * 0.26, -h * 0.16), (0.0, 0.02), (w * 0.26, -h * 0.16)],
+        ];
+        screen_marks(pen, base, &env, 1.8, col(PEARL, 0.95));
+    } else {
+        let kd = w / 176.0;
+        let dz = h / 52.0;
+        let pts = [
+            (c.x, c.y, z0 + dz),
+            (c.x + kd, c.y + kd, z0 + dz * 0.5),
+            (c.x, c.y, z0),
+            (c.x - kd, c.y - kd, z0 + dz * 0.5),
+        ];
+        plate_face(pen, &pts, face, rim, 2.0);
+        let arrows: [&[(f32, f32)]; 2] = [
+            &[
+                (-w * 0.14, -h * 0.22),
+                (w * 0.10, 0.0),
+                (-w * 0.14, h * 0.22),
+            ],
+            &[
+                (w * 0.14, -h * 0.22),
+                (-w * 0.10, 0.0),
+                (w * 0.14, h * 0.22),
+            ],
+        ];
+        screen_marks(pen, base, &arrows, 1.8, col(PEARL, 0.95));
+    }
+}
+
+/// A grounded door frame in a chamber: jamb posts and a lintel around the
+/// threshold, with a hanging sign. Locked thresholds show a closed panel with
+/// a brass lock; open ones spill light and hang a chevron sign (toward the
+/// next hall for Onward, back for Return). Cleared frames gain a brass seal.
+fn chamber_frame(pen: &mut Pen, p: &Passage, onward: bool, t: f32) {
+    let c = p.position;
+    let k = if p.nearby { 1.0 } else { 0.85 };
+    let half = 26.0;
+    let z_top = 1.62;
+    let z_lintel = 1.42;
+    // `side` shifts the post sideways on screen; `z` is a true world height,
+    // so the frame stands upright from the floor instead of lying flat.
+    let pier = |side: f32, z: f32| ward_pt((c.x, c.y, z), side, 0.0);
+    for side in [-half, half] {
+        let a = pier(side, 0.0);
+        let b = pier(side, z_top);
+        pen.line(a, b, 5.0, col(INK, 0.95));
+        pen.line(a, b, 2.6, col(PEARL, 0.55 * k));
+    }
+    let l0 = pier(-half, z_lintel);
+    let l1 = pier(half, z_lintel);
+    pen.line(l0, l1, 5.0, col(INK, 0.95));
+    pen.line(l0, l1, 2.6, col(PEARL, 0.6 * k));
+
+    let sw = 54.0 * k;
+    let sh = 34.0 * k;
+    let sign_z = 0.72;
+    let base = (c.x, c.y, sign_z + sh / 104.0);
+    if p.locked {
+        // Closed door panel with a brass lock.
+        let pts = plate(c, 0.12, 60.0 * k, z_lintel * 52.0 - 10.0);
+        plate_face(pen, &pts, col(INK, 0.55), col(PEARL, 0.4), 1.6);
+        let lb = (c.x, c.y, 0.74);
+        let mut shackle = [(0.0, 0.0); 17];
+        for (i, s) in shackle.iter_mut().enumerate() {
+            let a = PI * i as f32 / 16.0;
+            *s = (8.0 * a.cos(), 2.0 + 8.0 * a.sin());
+        }
+        screen_marks(pen, lb, &[&shackle[..]], 2.2, col(BRASS, 0.95));
+        let body: [&[(f32, f32)]; 2] = [
+            &[
+                (-7.0, 5.0),
+                (7.0, 5.0),
+                (7.0, -5.0),
+                (-7.0, -5.0),
+                (-7.0, 5.0),
+            ],
+            &[(-2.0, -5.0), (-2.0, -9.0), (2.0, -9.0), (2.0, -5.0)],
+        ];
+        screen_marks(pen, lb, &body, 2.0, col(BRASS, 0.95));
+    } else {
+        // Open threshold: light spills through the frame.
+        let light = [
+            (c.x - 0.13, c.y - 0.13, 0.0),
+            (c.x + 0.13, c.y + 0.13, 0.0),
+            (c.x + 0.13, c.y + 0.13, z_lintel - 0.14),
+            (c.x - 0.13, c.y - 0.13, z_lintel - 0.14),
+        ];
+        let breathe = 0.09 + 0.05 * ((t * 2.0).sin() + 1.0);
+        pen.path(&light, true, Some(col(PEARL, breathe)), None);
+        let pts = plate(c, sign_z, sw, sh);
+        let accent = if p.cleared { BRASS } else { TEAL };
+        plate_face(
+            pen,
+            &pts,
+            col(TEAL_DEEP, 0.96 * k),
+            col(accent, 0.92 * k),
+            1.8,
+        );
+        let chev: [&[(f32, f32)]; 1] = if onward {
+            [&[
+                (-sw * 0.16, -sh * 0.24),
+                (sw * 0.12, 0.0),
+                (-sw * 0.16, sh * 0.24),
+            ]]
+        } else {
+            [&[
+                (sw * 0.16, -sh * 0.24),
+                (-sw * 0.12, 0.0),
+                (sw * 0.16, sh * 0.24),
+            ]]
+        };
+        screen_marks(pen, base, &chev, 2.0, col(accent, 0.95));
+        if p.cleared {
+            let zs = sign_z + sh / 52.0 * 0.5;
+            pen.disc(c.x, c.y, zs, 5.0 * k, col(BRASS, 0.95));
+            pen.disc(c.x, c.y, zs, 2.0 * k, col(INK, 0.95));
+        }
+    }
+}
+
+/// Door mats and frames sit behind the actors and combat cues: the mat
+/// anchors the prop under its frame, and both stay under every actor.
+fn paint_passages(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
+    let mut pen = Pen {
+        win,
+        fit: snap.fit,
+        org: (f32::from(b.origin.x), f32::from(b.origin.y)),
+    };
+    let t = snap.time;
+    // Doorway anchors: quiet floor mats under the standing props. Kept soft
+    // so enemy warnings stay dominant.
+    for p in snap.passages.iter().flatten() {
+        passage_mat(&mut pen, p);
+    }
+    for p in snap.passages.iter().flatten() {
+        match p.kind {
+            PassageKind::Delivery | PassageKind::Detour => hall_sign(&mut pen, p, t),
+            PassageKind::Return => chamber_frame(&mut pen, p, false, t),
+            PassageKind::Onward => chamber_frame(&mut pen, p, true, t),
+        }
     }
 }
 
@@ -945,7 +1321,7 @@ fn reticle(pen: &mut Pen, hero: &Hero, a: Vec2, t: f32) {
     let charge = if ready {
         1.0
     } else {
-        1.0 - (hero.cast_cd / hero.cast_max.max(1e-3)).clamp(0.0, 1.0)
+        1.0 - (hero.cast_cd / hero.cast_cd_set.max(1e-3)).clamp(0.0, 1.0)
     };
     let alpha = if ready { 0.9 } else { 0.35 };
     let spin = t * 1.2;
@@ -1258,8 +1634,162 @@ fn sprite(
         .opacity(alpha)
 }
 
-/// Render the world into a viewport of `width` x `height`; `aim` is a world point.
-pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
+// --------------------------------------------------------- sorting mail ---
+//
+// A sack crosses the Sorting Floor on the baked sorter lane while the room's
+// encounter is live or cleared. The path is the one the Blender generator
+// lays down: under the intake hood at (-0.85, 4.70), straight -X for 3.30
+// units, a quarter arc of radius 0.55 about (-4.15, 4.15) into -Y, then
+// straight -Y for 10.15 units to (-4.70, -6.00) inside the dispatch outlet.
+// The whole authored route takes 7.8 s at constant belt speed; the following
+// 0.8 s the sack is entirely hidden while it resets under the intake hood.
+
+pub(super) const MAIL_PERIOD: f32 = 7.8 + 0.8;
+const MAIL_TRAVEL: f32 = 7.8;
+const MAIL_SEG_1: f32 = 3.30;
+const MAIL_ARC_R: f32 = 0.55;
+const MAIL_ARC_LEN: f32 = MAIL_ARC_R * PI * 0.5;
+const MAIL_SEG_2: f32 = 10.15;
+const MAIL_PATH_LEN: f32 = MAIL_SEG_1 + MAIL_ARC_LEN + MAIL_SEG_2;
+const MAIL_SPEED: f32 = MAIL_PATH_LEN / MAIL_TRAVEL;
+
+// The sack rides the rollers at this height. The five yaw views face -X up
+// to -Y, each turned pi/8 from the last; each is a 48x48 design cell (baked
+// at 3x), with the bottom-centre anchor at design (24, 34).
+const MAIL_Z: f32 = 0.28;
+const MAIL_SPRITE: f32 = 48.0;
+const MAIL_ANCHOR_X: f32 = 24.0;
+const MAIL_ANCHOR_Y: f32 = 34.0;
+
+static MAIL_FRAMES: [SpriteFrame; 5] = [
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/0.png"))),
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/1.png"))),
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/2.png"))),
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/3.png"))),
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/4.png"))),
+];
+/// The baked near-side shells, crimps and outlet lap standing in front of the
+/// lane: a single tight alpha crop of the ID pass.
+static MAIL_FOREGROUND_IMG: LazyLock<Arc<Image>> =
+    LazyLock::new(|| png(include_bytes!("../assets/sorting_mail/foreground.png")));
+/// Tight design-pixel crop (left, top, width, height) of that foreground.
+static MAIL_FOREGROUND_RECT: LazyLock<(f32, f32, f32, f32)> = LazyLock::new(|| {
+    let mut n = include_str!("../assets/sorting_mail/foreground.rect").split_whitespace();
+    let mut v = || {
+        n.next()
+            .expect("foreground.rect: four integers")
+            .parse()
+            .expect("integer")
+    };
+    (v(), v(), v(), v())
+});
+
+/// Position and tangent yaw along the authored belt at arc length `s`.
+fn mail_pose(s: f32) -> (Vec2, f32) {
+    if s <= MAIL_SEG_1 {
+        (Vec2::new(-0.85 - s, 4.70), PI)
+    } else if s <= MAIL_SEG_1 + MAIL_ARC_LEN {
+        let a = PI * 0.5 + (s - MAIL_SEG_1) / MAIL_ARC_R;
+        (
+            Vec2::new(-4.15 + MAIL_ARC_R * a.cos(), 4.15 + MAIL_ARC_R * a.sin()),
+            a + PI * 0.5,
+        )
+    } else {
+        (
+            Vec2::new(-4.70, 4.15 - (s - MAIL_SEG_1 - MAIL_ARC_LEN)),
+            3.0 * PI * 0.5,
+        )
+    }
+}
+
+/// Nearest of the five baked yaw views for a tangent yaw in [pi, 3pi/2].
+fn mail_yaw_index(yaw: f32) -> usize {
+    (((yaw - PI) * (8.0 / PI)).round() as i32).clamp(0, 4) as usize
+}
+
+/// Is the mail clock in its visible window? The wrap and the 0.8 s hidden
+/// reset live here so the shell only has to count seconds.
+pub(super) fn mail_visible(elapsed: f32) -> bool {
+    elapsed % MAIL_PERIOD < MAIL_TRAVEL
+}
+/// The sack's clock-to-pose step: position and yaw frame index while visible,
+/// None during the hidden reset window.
+fn mail_state(elapsed: f32) -> Option<(Vec2, usize)> {
+    if !mail_visible(elapsed) {
+        return None;
+    }
+    let s = (elapsed % MAIL_PERIOD) * MAIL_SPEED;
+    let (pos, yaw) = mail_pose(s);
+    Some((pos, mail_yaw_index(yaw)))
+}
+
+/// Board-local rect for a mail sprite whose bottom centre (design 24, 34)
+/// sits at world `pos` raised to the roller height; (0, 0) is the top-left
+/// of the fitted 900x600 board.
+fn mail_sprite_rect(fit: Fit, pos: Vec2) -> (f32, f32, f32, f32) {
+    let (fx, fy) = fit.project(pos.x, pos.y, MAIL_Z);
+    let s = fit.s;
+    (
+        (fx - fit.ox) - MAIL_ANCHOR_X * s,
+        (fy - fit.oy) - MAIL_ANCHOR_Y * s,
+        MAIL_SPRITE * s,
+        MAIL_SPRITE * s,
+    )
+}
+
+fn mail_sprite(fit: Fit, image: Arc<Image>, pos: Vec2) -> gpui::Img {
+    let (left, top, w, h) = mail_sprite_rect(fit, pos);
+    img(image)
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(w))
+        .h(px(h))
+        .object_fit(ObjectFit::Fill)
+}
+
+/// Board-local rect for the baked foreground crop, taken from
+/// `foreground.rect`; (0, 0) is the top-left of the fitted board.
+fn mail_foreground_rect(fit: Fit) -> (f32, f32, f32, f32) {
+    let (l, t, w, h) = *MAIL_FOREGROUND_RECT;
+    (l * fit.s, t * fit.s, w * fit.s, h * fit.s)
+}
+
+fn mail_foreground(fit: Fit) -> gpui::Img {
+    let (left, top, w, h) = mail_foreground_rect(fit);
+    img(MAIL_FOREGROUND_IMG.clone())
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(w))
+        .h(px(h))
+        .object_fit(ObjectFit::Fill)
+}
+
+/// Warm the sack frames and foreground once per process so the Sorting Floor's
+/// first loop does not wait on a GPUI decode; the images are shared across
+/// frames, so later frames skip the hidden copies.
+static MAIL_PRELOADED: AtomicBool = AtomicBool::new(false);
+
+fn preload_push_mail(preload: &mut Vec<Arc<Image>>) {
+    if !MAIL_PRELOADED.swap(true, Ordering::Relaxed) {
+        for f in &MAIL_FRAMES {
+            preload.push((**f).clone());
+        }
+        preload.push(MAIL_FOREGROUND_IMG.clone());
+    }
+}
+
+/// Render the world into a viewport of `width` x `height`; `aim` is a world
+/// point. `sorting_mail` is the shell's mail clock in seconds: when `Some`,
+/// the travelling sack is drawn on the Sorting Floor in its visible window.
+pub fn render(
+    world: &Game,
+    aim: Option<Vec2>,
+    width: f32,
+    height: f32,
+    sorting_mail: Option<f32>,
+) -> Div {
     let fit = Fit::new(width, height, world.camera);
     let time = world.time;
     let hero = Hero {
@@ -1269,7 +1799,7 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
         dash_cd: world.player.dash_cooldown,
         dash_max: world.player.dash_cooldown_max,
         cast_cd: world.player.cast_cooldown,
-        cast_max: world.player.cast_cooldown_max,
+        cast_cd_set: world.player.cast_cooldown_set,
         combo: world.player.combo,
         reach: world.mods.reach,
         flash: world.player.flash,
@@ -1315,6 +1845,12 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
     let hall = world.floor().and_then(|f| hall_art(f.id).map(|a| (f, a)));
     let in_hall = world.floor().is_some();
     let lost = world.phase == Phase::Lost;
+    let cleared = world.phase == Phase::Cleared;
+    let pickup = world.pickup();
+    let mut passages = [None; 2];
+    for (slot, p) in passages.iter_mut().zip(world.passages()) {
+        *slot = Some(p);
+    }
 
     // Depth-sorted actor list: (depth, foe index or None for the courier).
     let mut order: Vec<(f32, Option<usize>)> = Vec::with_capacity(foes.len() + 1);
@@ -1336,6 +1872,9 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
         aim,
         combat,
         hall: in_hall,
+        cleared,
+        passages,
+        pickup,
         chamber: world.chamber,
     });
     let front = Arc::clone(&ground);
@@ -1362,6 +1901,11 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
             // The chamber this hall leads to, and this hall's own occluders.
             preload.push(art.atlas.clone());
             preload.push(arena_image(world.chamber));
+            // The next chamber is the Sorting Floor: warm the sack and its
+            // foreground while the hall is still on screen.
+            if world.chamber == 1 {
+                preload_push_mail(&mut preload);
+            }
         }
         None => {
             root = root.child(
@@ -1387,6 +1931,9 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
                 }
                 None => preload.push(arena_image(world.chamber + 1)),
             }
+            if world.chamber == 1 {
+                preload_push_mail(&mut preload);
+            }
         }
     }
     // GPUI decodes an image off-thread the first time it is laid out and
@@ -1395,10 +1942,31 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
     for image in preload {
         root = root.child(img(image).absolute().size_0().invisible());
     }
+
+    // The travelling sack rides behind every gameplay element and marker: the
+    // baked near-side shells are redrawn over it, and the depth-sorted actors
+    // and telegraphs paint on top of both. The board clip hides the exit.
+    if let Some((pos, frame)) = sorting_mail.and_then(mail_state) {
+        // The sack and its baked foreground live in a board-sized viewport,
+        // so neither bleeds past the fitted board into the letterbox.
+        let mut board = div()
+            .absolute()
+            .left(px(fit.ox))
+            .top(px(fit.oy))
+            .w(px(DESIGN_W * fit.s))
+            .h(px(DESIGN_H * fit.s))
+            .overflow_hidden();
+        board = board.child(mail_sprite(fit, (*MAIL_FRAMES[frame]).clone(), pos));
+        board = board.child(mail_foreground(fit));
+        root = root.child(board);
+    }
     root = root.child(
         canvas(
             |_, _, _| (),
-            move |b, _, win, _| paint_ground(&ground, b, win),
+            move |b, _, win, _| {
+                paint_passages(&ground, b, win);
+                paint_ground(&ground, b, win);
+            },
         )
         .absolute()
         .size_full(),
@@ -1469,7 +2037,6 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
             root = root.child(piece);
         }
     }
-
     root = root.child(
         canvas(
             |_, _, _| (),
@@ -1490,6 +2057,14 @@ fn ward_pt(c: (f32, f32, f32), ox: f32, up: f32) -> (f32, f32, f32) {
     // Projection: screen x = 44 * (x + y), screen y drops 52 px per unit z.
     let k = ox / 88.0;
     (c.0 + k, c.1 + k, c.2 + up / 52.0)
+}
+
+/// Ground-plane point offset from `c` by screen pixels (`ox` right, `up`
+/// up on screen): the inverse of the ground projection, staying at `c`'s z.
+fn ground_pt(c: (f32, f32, f32), ox: f32, up: f32) -> (f32, f32, f32) {
+    let k = ox / 88.0;
+    let v = up / 48.4;
+    (c.0 + k - v, c.1 + k + v, c.2)
 }
 
 /// Flow tether on the floor from ward source to warded ally: dark edge, dashed
@@ -2396,6 +2971,104 @@ mod tests {
                 assert!((p.dest.2 - p.atlas.2 * 0.5).abs() < 0.51);
                 assert!((p.dest.3 - p.atlas.3 * 0.5).abs() < 0.51);
             }
+        }
+    }
+
+    // ----------------------------------------------------- sorting mail ---
+
+    #[test]
+    fn mail_path_matches_the_authored_belt() {
+        let (p, yaw) = mail_pose(0.0);
+        assert!((p.x + 0.85).abs() < 1e-4 && (p.y - 4.70).abs() < 1e-4);
+        assert!((yaw - PI).abs() < 1e-4);
+        let (pa, ya) = mail_pose(MAIL_SEG_1);
+        assert!((pa.x + 4.15).abs() < 1e-4 && (pa.y - 4.70).abs() < 1e-4);
+        assert!((ya - PI).abs() < 1e-4);
+        let (pb, yb) = mail_pose(MAIL_SEG_1 + MAIL_ARC_LEN);
+        assert!((pb.x + 4.70).abs() < 1e-4 && (pb.y - 4.15).abs() < 1e-4);
+        assert!((yb - 3.0 * PI / 2.0).abs() < 1e-4);
+        let (pc, yc) = mail_pose(MAIL_PATH_LEN);
+        assert!((pc.x + 4.70).abs() < 1e-4 && (pc.y + 6.00).abs() < 1e-4);
+        assert!((yc - 3.0 * PI / 2.0).abs() < 1e-4);
+        // The quarter turn keeps the rail radius about the elbow centre.
+        let c = Vec2::new(-4.15, 4.15);
+        for i in 0..=20 {
+            let s = MAIL_SEG_1 + MAIL_ARC_LEN * i as f32 / 20.0;
+            let p = mail_pose(s).0;
+            let r = (p.x - c.x).hypot(p.y - c.y);
+            assert!((r - MAIL_ARC_R).abs() < 1e-3, "arc radius at s={s}");
+        }
+        // Heading advances monotonically from -X to -Y around the turn.
+        let mut prev = -1.0;
+        for i in 0..=40 {
+            let s = MAIL_SEG_1 + MAIL_ARC_LEN * i as f32 / 40.0;
+            let yaw = mail_pose(s).1;
+            assert!(yaw >= prev - 1e-4, "yaw regressed at s={s}");
+            prev = yaw;
+        }
+        // The lane never enters the reachable floor.
+        for i in 0..=200 {
+            let s = MAIL_PATH_LEN * i as f32 / 200.0;
+            let p = mail_pose(s).0;
+            assert!(
+                p.x.abs().max(p.y.abs()) > ARENA,
+                "lane enters the arena at s={s}"
+            );
+        }
+    }
+
+    #[test]
+    fn mail_clock_loops_in_its_visible_and_hidden_windows() {
+        // Hidden throughout the reset window; visible at the intake point and
+        // at the same phase after a wrap.
+        assert!(mail_state(0.0).is_some());
+        assert!(mail_state(7.9).is_none());
+        assert!(mail_state(8.59).is_none());
+        assert!(mail_state(MAIL_PERIOD + 0.5).is_some());
+        // The wrap resumes exactly at the intake phase, with no motion jump.
+        let (pw, yw) = mail_state(0.5).unwrap();
+        let (pt, yt) = mail_state(MAIL_PERIOD + 0.5).unwrap();
+        assert!((pt.x - pw.x).abs() < 1e-4 && (pt.y - pw.y).abs() < 1e-4);
+        assert_eq!(yt, yw);
+        // Visible start sits at the intake hood, facing -X (frame 0).
+        let (pi, yi) = mail_state(0.0).unwrap();
+        assert!((pi.x + 0.85).abs() < 1e-4 && (pi.y - 4.70).abs() < 1e-4);
+        assert_eq!(yi, 0);
+        // The last visible instant reaches the dispatch outlet (-Y, frame 4).
+        let (po, yo) = mail_state(MAIL_TRAVEL - 1e-4).unwrap();
+        assert!((po.x + 4.70).abs() < 1e-3 && (po.y + 6.00).abs() < 1e-3);
+        assert_eq!(yo, 4);
+    }
+
+    #[test]
+    fn mail_yaw_frames_cover_the_turn_without_gaps() {
+        for i in 0..=4 {
+            assert_eq!(mail_yaw_index(PI + i as f32 * PI / 8.0), i);
+        }
+        let mut seen = [false; 5];
+        for i in 0..=100 {
+            let s = MAIL_PATH_LEN * i as f32 / 100.0;
+            seen[mail_yaw_index(mail_pose(s).1)] = true;
+        }
+        assert!(
+            seen.iter().all(|&v| v),
+            "every yaw frame appears on the loop"
+        );
+    }
+
+    #[test]
+    fn mail_sprite_registered_inside_the_foreground_at_the_reset_pose() {
+        // Runtime mirror of the bake's `_check_reset`: at the reset pose the
+        // whole sprite rect stays inside the baked foreground crop.
+        let pos = mail_state(0.0).expect("reset pose is visible").0;
+        for (w, h) in VIEWPORTS {
+            let fit = Fit::new(w, h, Vec2::ZERO);
+            let (sl, st, sw, sh) = mail_sprite_rect(fit, pos);
+            let (fl, ft, fw, fh) = mail_foreground_rect(fit);
+            assert!(
+                sl >= fl && st >= ft && sl + sw <= fl + fw && st + sh <= ft + fh,
+                "reset sprite outside foreground at {w}x{h}"
+            );
         }
     }
 }

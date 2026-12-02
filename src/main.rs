@@ -13,15 +13,15 @@ mod settings;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds, Context, Div,
-    FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, Stateful, Styled, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size, App,
+    Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    Stateful, Styled, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 use engine::{
-    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, Phase, Vec2, CHAMBERS,
-    HEAL_BETWEEN_CHAMBERS,
+    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, PickupKind,
+    Vec2, CAST_CHARGE_MULT, CAST_CHARGE_SECONDS, CHAMBERS, HEAL_BETWEEN_CHAMBERS,
 };
 use settings::{Settings, SettingsStore};
 
@@ -83,6 +83,51 @@ struct Latch {
     strike: bool,
     cast: bool,
     dash: bool,
+    interact: bool,
+}
+
+// -------------------------------------------------------------- mail clock ---
+// The Sorting Floor's travelling sack runs on its own clock so it keeps moving
+// during the endorsement choice, when the simulation is inert. The shell only
+// counts seconds: the scene decides visibility and the loop wrap.
+fn sorting_mail_eligible(g: &Game) -> bool {
+    g.chamber == 1
+        && !g.in_detour()
+        && g.lesson.is_none()
+        && matches!(g.phase, Phase::Combat | Phase::Cleared | Phase::Choice)
+}
+
+struct MailClock {
+    elapsed: f32,
+}
+
+impl MailClock {
+    fn new() -> Self {
+        MailClock { elapsed: 0.0 }
+    }
+
+    /// One 1/60 s shell tick alongside the simulation. Leaving the required
+    /// Sorting room (another phase, chamber, detour or the drill) resets the
+    /// journey so a re-entry never resumes a stale position. While the game is
+    /// paused or unfocused the clock freezes in place: this never touches the
+    /// simulation, it only gates the presentation clock.
+    fn step(&mut self, g: &Game, paused: bool, focused: bool) {
+        if !sorting_mail_eligible(g) {
+            self.elapsed = 0.0;
+            return;
+        }
+        if paused || !focused {
+            return;
+        }
+        self.elapsed += STEP;
+        if self.elapsed >= scene::MAIL_PERIOD {
+            self.elapsed -= scene::MAIL_PERIOD;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.elapsed = 0.0;
+    }
 }
 
 struct Shell {
@@ -103,6 +148,10 @@ struct Shell {
     settings: Settings,
     settings_open: bool,
     settings_error: Option<String>,
+    /// The Sorting Floor mail journey clock (see `MailClock`).
+    mail: MailClock,
+    /// Whether the window is active and the game's focus handle owns focus.
+    focused: bool,
     _loop: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -122,13 +171,20 @@ impl Shell {
         let mut subs = Vec::new();
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.focused = false;
                 this.lose_focus();
                 cx.notify();
             } else {
+                this.focused = this.focus.is_focused(window);
                 this.acc = 0.0;
             }
         }));
+        subs.push(cx.on_focus_in(&focus, window, |this, window, cx| {
+            this.focused = window.is_window_active();
+            cx.notify();
+        }));
         subs.push(cx.on_focus_out(&focus, window, |this, _ev, _window, cx| {
+            this.focused = false;
             this.lose_focus();
             cx.notify();
         }));
@@ -169,6 +225,8 @@ impl Shell {
             settings,
             settings_open: false,
             settings_error: None,
+            mail: MailClock::new(),
+            focused: window.is_window_active(),
             _loop: task,
             _subs: subs,
         }
@@ -178,7 +236,10 @@ impl Shell {
     fn lose_focus(&mut self) {
         self.held = Held::default();
         self.latch = Latch::default();
-        if matches!(self.game.phase, Phase::Combat | Phase::Explore) {
+        if matches!(
+            self.game.phase,
+            Phase::Combat | Phase::Explore | Phase::Cleared
+        ) {
             self.paused = true;
         }
     }
@@ -193,6 +254,7 @@ impl Shell {
         self.drilled = true;
         self.acc = 0.0;
         self.latch = Latch::default();
+        self.mail.reset();
     }
 
     fn restart(&mut self, drill: bool) {
@@ -211,10 +273,11 @@ impl Shell {
         self.paused = false;
         self.acc = 0.0;
         self.latch = Latch::default();
+        self.mail.reset();
     }
 
     fn skip_drill(&mut self) {
-        if self.game.lesson.is_some() {
+        if self.game.lesson.is_some() && !self.game.in_detour() {
             self.game.skip_drill();
             self.latch = Latch::default();
             self.acc = 0.0;
@@ -281,7 +344,10 @@ impl Shell {
     }
 
     fn live(&self) -> bool {
-        matches!(self.game.phase, Phase::Combat | Phase::Explore) && !self.paused
+        matches!(
+            self.game.phase,
+            Phase::Combat | Phase::Explore | Phase::Cleared
+        ) && !self.paused
     }
 
     fn build_input(&self) -> Input {
@@ -319,6 +385,7 @@ impl Shell {
             strike: h.strike_key || h.lmb || self.latch.strike,
             cast: h.cast_key || h.rmb || self.latch.cast,
             dash: self.latch.dash,
+            interact: self.latch.interact,
         }
     }
 
@@ -337,6 +404,9 @@ impl Shell {
             }
             let input = self.build_input();
             self.game.step(input);
+            // The mail clock rides the same fixed step, so it only ever
+            // repaints on the ticks the simulation already drives.
+            self.mail.step(&self.game, self.paused, self.focused);
             self.latch = Latch::default();
             self.acc -= STEP;
             steps += 1;
@@ -372,26 +442,29 @@ impl Shell {
             "j" => {
                 self.held.strike_key = true;
                 self.keyboard_aim = true;
-                if fresh && self.live() {
+                if fresh && self.game.phase == Phase::Combat && !self.paused {
                     self.latch.strike = true;
                 }
             }
             "k" => {
                 self.held.cast_key = true;
                 self.keyboard_aim = true;
-                if fresh && self.live() {
+                if fresh && self.game.phase == Phase::Combat && !self.paused {
                     self.latch.cast = true;
                 }
             }
+            "e" if fresh && self.live() => self.latch.interact = true,
             "space" if fresh => match self.game.phase {
                 Phase::Ready => self.dispatch(false),
-                Phase::Combat | Phase::Explore if !self.paused => self.latch.dash = true,
+                Phase::Combat | Phase::Explore | Phase::Cleared if !self.paused => {
+                    self.latch.dash = true
+                }
                 _ => {}
             },
             "enter" if fresh => match self.game.phase {
                 Phase::Ready => self.dispatch(false),
                 Phase::Won | Phase::Lost => self.restart(false),
-                Phase::Combat | Phase::Explore if self.paused => self.resume(),
+                Phase::Combat | Phase::Explore | Phase::Cleared if self.paused => self.resume(),
                 _ => {}
             },
             "tab" if fresh && self.live() && self.game.phase == Phase::Combat => self.skip_drill(),
@@ -403,7 +476,10 @@ impl Shell {
             "escape" if fresh => {
                 if self.paused {
                     self.resume();
-                } else if matches!(self.game.phase, Phase::Combat | Phase::Explore) {
+                } else if matches!(
+                    self.game.phase,
+                    Phase::Combat | Phase::Explore | Phase::Cleared
+                ) {
                     self.held = Held::default();
                     self.latch = Latch::default();
                     self.paused = true;
@@ -453,11 +529,15 @@ impl Shell {
             match e.button {
                 MouseButton::Left => {
                     self.held.lmb = true;
-                    self.latch.strike = true;
+                    if self.game.phase == Phase::Combat {
+                        self.latch.strike = true;
+                    }
                 }
                 MouseButton::Right => {
                     self.held.rmb = true;
-                    self.latch.cast = true;
+                    if self.game.phase == Phase::Combat {
+                        self.latch.cast = true;
+                    }
                 }
                 _ => {}
             }
@@ -776,7 +856,10 @@ impl Render for Shell {
         let aim = match self.mouse {
             Some((mx, my))
                 if !self.keyboard_aim
-                    && matches!(self.game.phase, Phase::Combat | Phase::Explore)
+                    && matches!(
+                        self.game.phase,
+                        Phase::Combat | Phase::Explore | Phase::Cleared
+                    )
                     && mx >= m.bx
                     && mx <= m.bx + m.bw
                     && my >= m.by
@@ -834,12 +917,23 @@ impl Render for Shell {
             .text_color(rgb(PEARL))
             .overflow_hidden()
             .cursor_crosshair()
-            .child(scene::render(&self.game, aim, m.bw, m.bh))
+            .child(scene::render(
+                &self.game,
+                aim,
+                m.bw,
+                m.bh,
+                if sorting_mail_eligible(&self.game) {
+                    Some(self.mail.elapsed)
+                } else {
+                    None
+                },
+            ))
             .child(self.hud_top_left())
             .children(self.hud_boss())
             .child(self.hud_top_right())
             .children(self.hud_drill(cx))
-            .children(self.hud_objective())
+            .children(self.hud_hall_card())
+            .children(self.hud_locked_prompt())
             .children(self.overlay(m, cx))
             .when(
                 self.settings.show_control_hints
@@ -964,7 +1058,7 @@ impl Shell {
         let dash_ready = p.dash_cooldown <= 0.0;
         let cast_ready = p.cast_cooldown <= 0.0;
         let dash_frac = frac(p.dash_cooldown, p.dash_cooldown_max);
-        let cast_frac = frac(p.cast_cooldown, p.cast_cooldown_max);
+        let cast_frac = frac(p.cast_cooldown, p.cast_cooldown_set);
         let cd_text = |cd: f32| {
             if cd <= 0.0 {
                 "READY".to_string()
@@ -1062,6 +1156,9 @@ impl Shell {
             );
         }
 
+        let charge = self.game.cast_speed_remaining();
+        let cue = self.game.pickup_cue();
+
         div()
             .absolute()
             .top(px(18.0))
@@ -1072,7 +1169,57 @@ impl Shell {
             .gap(px(8.0))
             .child(hull_card)
             .child(abilities_row)
+            // Cast-charge boost: remaining simulation seconds and a depleting
+            // gauge, only while the boost is actually active.
+            .when(charge > 0.0, |hud| {
+                let frac = (charge / CAST_CHARGE_SECONDS).clamp(0.0, 1.0);
+                hud.child(
+                    hud_card()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .w(px(104.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_color(rgb(BRASS))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .justify_between()
+                                .child(mono("CAST CHARGE", 9.0, PEARL_DIM))
+                                .child(
+                                    mono(format!("{:.1}s", charge), 12.0, BRASS)
+                                        .font_weight(FontWeight::BOLD),
+                                ),
+                        )
+                        .child(gauge(frac, BRASS)),
+                )
+            })
             .when(!self.boons.is_empty(), |hud| hud.child(endorsements))
+            // Collection cue: brief notice straight from the engine while a
+            // pickup was just taken. No status when nothing was collected.
+            .when(cue.is_some(), |hud| {
+                let (title, sub) = match cue.unwrap() {
+                    PickupKind::FirstAid => (
+                        "FIRST AID",
+                        format!("+{:.0} HULL", self.game.first_aid_healed()),
+                    ),
+                    PickupKind::CastSpeed => ("CAST BOOST", "FASTER CASTS".to_string()),
+                };
+                hud.child(
+                    hud_card()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_color(rgb(BRASS))
+                        .child(mono(title, 10.0, GLOW).font_weight(FontWeight::BOLD))
+                        .child(mono(sub, 11.0, PEARL).font_weight(FontWeight::BOLD)),
+                )
+            })
     }
 
     /// Top-center HUD: BotW-style cinematic boss health bar when the Postmaster is present.
@@ -1158,9 +1305,11 @@ impl Shell {
             match g.phase {
                 Phase::Ready => ("STANDBY", GLOW),
                 Phase::Explore => ("EN ROUTE", GLOW),
+                Phase::Combat if g.in_detour() => ("SIDE ENCOUNTER", BRASS),
                 Phase::Combat if g.lesson.is_some() => ("DRILL", GLOW),
                 Phase::Combat => ("UNDER TOW", WAX),
                 Phase::Choice => ("ENDORSEMENT DUE", BRASS),
+                Phase::Cleared => ("CLEARED", GLOW),
                 Phase::Won => ("DELIVERED", BRASS),
                 Phase::Lost => ("RETURNED", WAX),
             }
@@ -1178,6 +1327,15 @@ impl Shell {
             bays = bays.child(div().flex_1().h(px(3.0)).rounded(px(1.5)).bg(rgb(c)));
         }
 
+        let detour = g.in_detour();
+        let (loc_title, loc_sub) = if detour {
+            (g.detour_name(), "OPTIONAL STOP".to_string())
+        } else {
+            (
+                engine::chamber_name(ch),
+                format!("CH {}/{}", roman(ch.min(9)), roman(CHAMBERS)),
+            )
+        };
         let location_card = hud_card()
             .flex()
             .flex_col()
@@ -1206,18 +1364,11 @@ impl Shell {
                     .w_full()
                     .gap(px(12.0))
                     .child(
-                        serif(engine::chamber_name(ch), 17.0, PEARL)
+                        serif(loc_title, 17.0, PEARL)
                             .font_weight(FontWeight::BOLD)
                             .line_height(px(19.0)),
                     )
-                    .child(
-                        mono(
-                            format!("CH {}/{}", roman(ch.min(9)), roman(CHAMBERS)),
-                            10.0,
-                            BRASS,
-                        )
-                        .font_weight(FontWeight::BOLD),
-                    ),
+                    .child(mono(loc_sub, 10.0, BRASS).font_weight(FontWeight::BOLD)),
             )
             .child(bays);
 
@@ -1268,7 +1419,7 @@ impl Shell {
     /// from `Game::lesson`.
     fn hud_drill(&self, cx: &mut Context<Self>) -> Option<Div> {
         let lesson = self.game.lesson?;
-        if self.paused || self.game.phase != Phase::Combat {
+        if self.paused || self.game.phase != Phase::Combat || self.game.in_detour() {
             return None;
         }
         let (title, keys, detail): (&str, &[&str], &str) = match lesson {
@@ -1387,12 +1538,144 @@ impl Shell {
         )
     }
 
-    /// Bottom-centre objective while walking a hall. The full control hints
-    /// show on pause, as in a chamber.
-    fn hud_objective(&self) -> Option<Div> {
-        if self.paused || self.game.phase != Phase::Explore {
+    /// Bottom-centre hall card: the route objective while walking an explorable
+    /// hall (`Explore` or `Cleared`), plus the nearby door prompt when the
+    /// courier stands at a passage. The full control hints show on pause, as
+    /// in a chamber.
+    fn hud_hall_card(&self) -> Option<Div> {
+        if self.paused || !matches!(self.game.phase, Phase::Explore | Phase::Cleared) {
             return None;
         }
+        let g = &self.game;
+        let cleared = g.phase == Phase::Cleared;
+
+        let mut card = hud_card()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .max_w(px(480.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .border_color(rgb(TEAL_HI));
+
+        if cleared {
+            let (title, sub) = if g.in_detour() {
+                ("SIDE ENCOUNTER CLEARED", "THE OPTIONAL ROOM IS SORTED.")
+            } else {
+                ("DELIVERY CLEARED", "THE REQUIRED STOP IS SORTED.")
+            };
+            card = card
+                .child(mono(title, 9.0, GLOW).font_weight(FontWeight::BOLD))
+                .child(mono(sub, 11.0, PEARL));
+            // The return door is always open here; the onward door appears
+            // unless the courier is still inside the side room.
+            if let Some(r) = g.passages().find(|p| p.kind == PassageKind::Return) {
+                card = card.child(mono(format!("RETURN TO {}", r.destination), 11.0, PEARL));
+            }
+            if let Some(o) = g.passages().find(|p| p.kind == PassageKind::Onward) {
+                card = card.child(mono(format!("ONWARD TO {}", o.destination), 11.0, PEARL));
+            }
+        } else {
+            let line = match g.passages().find(|p| p.kind == PassageKind::Delivery) {
+                Some(d) => format!("Follow the hall to the {}.", d.destination),
+                None => "Follow the hall to the chamber door.".to_string(),
+            };
+            card = card
+                .child(mono("DELIVERY ROUTE", 9.0, GLOW).font_weight(FontWeight::BOLD))
+                .child(mono(line, 11.0, PEARL));
+            if let Some(d) = g
+                .passages()
+                .find(|p| p.kind == PassageKind::Detour && !p.cleared)
+            {
+                card = card.child(mono(
+                    format!(
+                        "AN OPTIONAL SIDE ENCOUNTER WAITS \u{00b7} {}",
+                        d.destination
+                    ),
+                    10.0,
+                    PEARL_DIM,
+                ));
+            }
+        }
+
+        // Nearby door prompt: the closest passage underfoot, locked or not.
+        if let Some(p) = g.passages().filter(|p| p.nearby).min_by(|a, b| {
+            let da = (a.position - g.player.pos).len_sq();
+            let db = (b.position - g.player.pos).len_sq();
+            da.total_cmp(&db)
+        }) {
+            if p.locked {
+                card = card.child(
+                    div()
+                        .mt(px(2.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(keycap("LOCKED"))
+                        .child(mono(p.destination, 11.0, PEARL_DIM)),
+                );
+            } else {
+                let verb = if (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour)
+                    && p.cleared
+                {
+                    "REVISIT"
+                } else if p.kind == PassageKind::Delivery {
+                    "ENTER"
+                } else if p.kind == PassageKind::Detour {
+                    "ENTER DETOUR"
+                } else if p.kind == PassageKind::Return {
+                    "RETURN"
+                } else {
+                    "CONTINUE"
+                };
+                let mut row = div()
+                    .mt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(keycap("E"))
+                    .child(
+                        mono(format!("{verb} {}", p.destination), 11.0, PEARL)
+                            .font_weight(FontWeight::BOLD),
+                    );
+                if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
+                    row = row.child(mono("CLEARED", 9.0, GLOW).font_weight(FontWeight::BOLD));
+                }
+                card = card.child(row);
+            }
+        }
+
+        Some(
+            div()
+                .absolute()
+                .bottom(px(14.0))
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(card),
+        )
+    }
+
+    /// Show the nearest locked threshold in combat, without competing with the drill.
+    fn hud_locked_prompt(&self) -> Option<Div> {
+        let g = &self.game;
+        if self.paused || g.phase != Phase::Combat || (g.lesson.is_some() && !g.in_detour()) {
+            return None;
+        }
+        let p = g
+            .passages()
+            .filter(|p| p.nearby && p.locked)
+            .min_by(|a, b| {
+                let da = (a.position - g.player.pos).len_sq();
+                let db = (b.position - g.player.pos).len_sq();
+                da.total_cmp(&db)
+            })?;
         Some(
             div()
                 .absolute()
@@ -1404,25 +1687,21 @@ impl Shell {
                 .child(
                     hud_card()
                         .flex()
-                        .flex_col()
+                        .flex_row()
                         .items_center()
-                        .gap(px(4.0))
-                        .px(px(18.0))
-                        .py(px(8.0))
-                        .child(mono("DELIVERY ROUTE", 9.0, GLOW).font_weight(FontWeight::BOLD))
-                        .child(mono("Follow the hall to the chamber door.", 11.0, PEARL))
-                        .child(mono(
-                            "SPACE DASHES · STRIKE AND CAST AT THE CHAMBER",
-                            9.0,
-                            PEARL_DIM,
-                        )),
+                        .gap(px(6.0))
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .border_color(rgb(TEAL_HI))
+                        .child(keycap("LOCKED"))
+                        .child(mono(p.destination, 11.0, PEARL_DIM)),
                 ),
         )
     }
 
     /// Bottom-center HUD: subtle BotW-style control button prompts.
     fn hud_bottom_controls(&self) -> Div {
-        let hall = self.game.phase == Phase::Explore;
+        let hall = matches!(self.game.phase, Phase::Explore | Phase::Cleared);
         div()
             .absolute()
             .bottom(px(14.0))
@@ -1450,7 +1729,8 @@ impl Shell {
                     })
                     .child(control_hint("SPACE", "Dash"))
                     .child(control_hint("ESC", "Pause"))
-                    .when(hall, |row| {
+                    .when(hall, |row| row.child(control_hint("E", "Doors")))
+                    .when(self.game.phase == Phase::Explore, |row| {
                         row.child(mono("STRIKE AND CAST BEGIN AT THE CHAMBER", 9.0, PEARL_DIM))
                     }),
             )
@@ -1493,6 +1773,19 @@ impl Shell {
                     11.0,
                     PEARL_DIM,
                 ));
+
+            let charge = self.game.cast_speed_remaining();
+            if charge > 0.0 {
+                panel = panel.child(mono(
+                    format!(
+                        "CAST CHARGE ACTIVE \u{00b7} {:.0}% COOLDOWN \u{00b7} {:.1}s REMAINING",
+                        CAST_CHARGE_MULT * 100.0,
+                        charge
+                    ),
+                    10.0,
+                    BRASS,
+                ));
+            }
 
             if !self.boons.is_empty() {
                 let mut list = div()
@@ -1609,8 +1902,12 @@ impl Shell {
                     ),
             ),
             Phase::Choice => {
+                let sorting = self.game.chamber == 1;
                 let card_w = ((m.bw - 120.0) / 3.0).clamp(180.0, 260.0);
-                let mut cards = div().flex().flex_row().gap(px(16.0));
+                let mut cards = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(if sorting { 12.0 } else { 16.0 }));
                 for i in 0..3 {
                     let b = self.game.choices[i];
                     cards = cards.child(
@@ -1618,9 +1915,9 @@ impl Shell {
                             .id(("boon", i))
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(if sorting { 6.0 } else { 10.0 }))
                             .w(px(card_w))
-                            .p(px(16.0))
+                            .p(px(if sorting { 12.0 } else { 16.0 }))
                             .rounded(px(4.0))
                             .bg(rgba(0x071a1ef0))
                             .border_1()
@@ -1644,14 +1941,44 @@ impl Shell {
                                     ))
                                     .child(keycap(format!("{}", i + 1))),
                             )
-                            .child(rule(TEAL_HI))
-                            .child(serif(b.title(), 19.0, PEARL).font_weight(FontWeight::BOLD))
-                            .child(rule(TEAL_HI))
+                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
+                            .child(
+                                serif(b.title(), if sorting { 17.0 } else { 19.0 }, PEARL)
+                                    .font_weight(FontWeight::BOLD),
+                            )
+                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
                             .child(preview_block(self.game.boon_preview(b))),
                     );
                 }
-                Some(
+                let panel = if sorting {
+                    // Keep the whole parcel route above the cards and their scrim.
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(240.0))
+                                .bg(linear_gradient(
+                                    0.0,
+                                    linear_color_stop(rgba(0x040b0de8), 0.0),
+                                    linear_color_stop(rgba(0x040b0d00), 1.0),
+                                )),
+                        )
+                } else {
                     veil(div())
+                };
+                Some(
+                    panel
                         .child(
                             mono(
                                 format!(
@@ -1665,11 +1992,21 @@ impl Shell {
                             .font_weight(FontWeight::BOLD),
                         )
                         .child(
-                            serif("Select an Endorsement", 32.0, PEARL)
-                                .font_weight(FontWeight::BOLD)
-                                .line_height(px(36.0)),
+                            serif(
+                                "Select an Endorsement",
+                                if sorting { 26.0 } else { 32.0 },
+                                PEARL,
+                            )
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(if sorting {
+                                30.0
+                            } else {
+                                36.0
+                            })),
                         )
-                        .child(mono("PICK ONE STAMP FOR THE SATCHEL", 10.0, PEARL_DIM))
+                        .when(!sorting, |panel| {
+                            panel.child(mono("PICK ONE STAMP FOR THE SATCHEL", 10.0, PEARL_DIM))
+                        })
                         .child(cards)
                         .child(mono(
                             "PRESS 1 \u{00b7} 2 \u{00b7} 3 OR CLICK A CARD",
@@ -1680,7 +2017,7 @@ impl Shell {
             }
             Phase::Won => Some(self.end_card(true, cx)),
             Phase::Lost => Some(self.end_card(false, cx)),
-            Phase::Combat | Phase::Explore => None,
+            Phase::Combat | Phase::Explore | Phase::Cleared => None,
         }
     }
 
@@ -1884,4 +2221,222 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod mail_lifecycle_tests {
+    use super::*;
+    use crate::engine::PassageKind;
+
+    fn idle() -> Input {
+        Input::default()
+    }
+
+    /// A fresh `interact` edge, as from the E key.
+    fn interact_edge() -> Input {
+        Input {
+            interact: true,
+            ..idle()
+        }
+    }
+
+    fn walk_route(g: &mut Game, name: &str) {
+        let points = g.floor().expect("in a hall").route(name).expect("route");
+        g.walk_through(points);
+    }
+
+    /// Start a run, walk the main route and press E at the stop door: the
+    /// real transition from the hall into the Sorting chamber.
+    fn into_delivery_combat(g: &mut Game) {
+        g.start();
+        walk_route(g, "main");
+        assert_eq!(g.phase, Phase::Explore);
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert!(!g.in_detour());
+    }
+
+    /// Kill everything already on the floor until the chamber resolves, the
+    /// same way play resolves waves.
+    fn clear_combat(g: &mut Game) {
+        for _ in 0..20_000 {
+            if g.phase != Phase::Combat {
+                break;
+            }
+            g.player.hp = g.player.max_hp;
+            for e in g.enemies.iter_mut() {
+                e.hp = 0.0;
+            }
+            g.step(idle());
+        }
+        assert_eq!(g.phase, Phase::Cleared);
+    }
+
+    /// Steer to `kind`'s arena passage and press E there.
+    fn at_passage_and_interact(g: &mut Game, kind: PassageKind) {
+        for _ in 0..360 {
+            let p = g.passages().find(|p| p.kind == kind).expect("passage");
+            if p.nearby {
+                break;
+            }
+            g.step(Input {
+                movement: (p.position - g.player.pos).norm(),
+                ..idle()
+            });
+        }
+        g.step(interact_edge());
+    }
+
+    #[test]
+    fn mail_clock_waits_out_the_opening_drill() {
+        let mut g = Game::new(7);
+        g.start_drill();
+        walk_route(&mut g, "main");
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert!(g.lesson.is_some());
+
+        let mut mail = MailClock::new();
+        for _ in 0..120 {
+            mail.step(&g, false, true);
+        }
+        assert_eq!(mail.elapsed, 0.0);
+
+        g.skip_drill();
+        assert!(g.lesson.is_none());
+        for _ in 0..60 {
+            mail.step(&g, false, true);
+        }
+        assert!((mail.elapsed - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mail_clock_freezes_on_pause_or_focus_loss_and_resumes() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        let mid = mail.elapsed;
+        assert!(mid > 0.0);
+
+        for _ in 0..30 {
+            mail.step(&g, true, true);
+        }
+        assert_eq!(mail.elapsed, mid);
+
+        for _ in 0..30 {
+            mail.step(&g, false, false);
+        }
+        assert_eq!(mail.elapsed, mid);
+
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!((mail.elapsed - (mid + 0.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mail_clock_keeps_running_through_the_endorsement_choice() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+        clear_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..10 {
+            mail.step(&g, false, true);
+        }
+        let cleared_elapsed = mail.elapsed;
+        assert!(cleared_elapsed > 0.0);
+
+        at_passage_and_interact(&mut g, PassageKind::Onward);
+        assert_eq!(g.phase, Phase::Choice);
+        mail.step(&g, false, true);
+        assert!((mail.elapsed - cleared_elapsed - STEP).abs() < 1e-4);
+
+        // Unfocused at the prompt freezes; refocus resumes without reset.
+        mail.step(&g, false, false);
+        assert_eq!(mail.elapsed, cleared_elapsed + STEP);
+        mail.step(&g, false, true);
+        assert!((mail.elapsed - cleared_elapsed - 2.0 * STEP).abs() < 1e-4);
+
+        // Choosing moves on to the next chamber's hall: the journey resets.
+        g.choose(0);
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+    }
+
+    #[test]
+    fn mail_clock_resets_when_leaving_the_sorting_room() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+        clear_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!(mail.elapsed > 0.0);
+
+        at_passage_and_interact(&mut g, PassageKind::Return);
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+    }
+
+    #[test]
+    fn mail_clock_resets_on_retry() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!(mail.elapsed > 0.0);
+
+        // A stationary courier eventually loses to the seeded waves; P is
+        // only available on the results screen.
+        for _ in 0..5_000 {
+            g.step(idle());
+            if g.phase == Phase::Lost {
+                break;
+            }
+        }
+        assert_eq!(g.phase, Phase::Lost);
+
+        g.retry();
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+        walk_route(&mut g, "main");
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert_eq!(g.seed(), 7);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, STEP);
+    }
+
+    #[test]
+    fn mail_clock_skips_the_sorting_annex() {
+        let mut g = Game::new(5);
+        g.start();
+        let floor = g.floor().unwrap();
+        let main = floor.route("main").unwrap();
+        let junction = floor.route("side").unwrap()[0];
+        let junction_index = main.iter().position(|&p| p == junction).unwrap();
+        g.walk_through(&main[..=junction_index]);
+        walk_route(&mut g, "side");
+        g.step(interact_edge());
+        assert!(g.in_detour());
+
+        let mut mail = MailClock::new();
+        for _ in 0..120 {
+            mail.step(&g, false, true);
+        }
+        assert_eq!(mail.elapsed, 0.0);
+    }
 }

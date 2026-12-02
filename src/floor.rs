@@ -55,6 +55,8 @@ pub struct Floor {
     pub bounds_max: Vec2,
     pub entrance: Vec2,
     pub entrance_facing: Vec2,
+    /// Optional pickup spawn: first-aid kit position in world units.
+    pub first_aid: Option<Vec2>,
     pub blocks: Vec<Block>,
     pub doors: Vec<Door>,
     pub routes: Vec<(&'static str, Vec<Vec2>)>,
@@ -203,6 +205,7 @@ fn parse(file: &str, src: &'static str) -> Floor {
     let mut blocks = Vec::new();
     let mut doors = Vec::new();
     let mut routes: Vec<(&'static str, Vec<Vec2>)> = Vec::new();
+    let mut first_aid = None;
 
     for (n, raw) in src.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -273,6 +276,15 @@ fn parse(file: &str, src: &'static str) -> Floor {
                 // Read by the bake and the annotated plans.
                 need(0, 2);
             }
+            "pickup" => {
+                // Optional pickup record; a duplicate is malformed.
+                name("pickup kind", &["first_aid"]);
+                let v = need(1, 2);
+                if first_aid.is_some() {
+                    fail(file, n + 1, "duplicate pickup `first_aid`");
+                }
+                first_aid = Some(Vec2::new(v[0], v[1]));
+            }
             "block" => {
                 name(
                     "block kind",
@@ -332,6 +344,7 @@ fn parse(file: &str, src: &'static str) -> Floor {
         bounds_max,
         entrance,
         entrance_facing,
+        first_aid,
         blocks,
         doors,
         routes,
