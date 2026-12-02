@@ -55,8 +55,8 @@ const FIRST_AID_HEAL: f32 = 30.0;
 const PICKUP_RADIUS: f32 = 0.45;
 /// Cast-speed charge: cast cooldown multiplier for `CAST_CHARGE_SECONDS` of
 /// active simulation, composing with endorsed cooldown cards.
-const CAST_CHARGE_MULT: f32 = 0.65;
-const CAST_CHARGE_SECONDS: f32 = 20.0;
+pub const CAST_CHARGE_MULT: f32 = 0.65;
+pub const CAST_CHARGE_SECONDS: f32 = 20.0;
 /// Seconds the collected pickup's label stays on the HUD.
 const PICKUP_CUE_TIME: f32 = 2.0;
 /// The cleared Vault Reserve reward, opposite the return door, clear of the
@@ -504,6 +504,8 @@ pub struct Player {
     pub cast_cooldown: f32,
     pub dash_cooldown_max: f32,
     pub cast_cooldown_max: f32,
+    /// The full duration the currently running cast cooldown started from.
+    pub cast_cooldown_set: f32,
     pub flash: f32,
     /// Next strike's chain step (0, 1, 2 = finisher).
     pub combo: u8,
@@ -536,6 +538,7 @@ impl Player {
             cast_cooldown: 0.0,
             dash_cooldown_max: BASE_DASH_COOLDOWN,
             cast_cooldown_max: BASE_CAST_COOLDOWN,
+            cast_cooldown_set: BASE_CAST_COOLDOWN,
             flash: 0.0,
             combo: 0,
             invuln: 0.0,
@@ -764,6 +767,9 @@ pub struct Game {
     pickup: Option<Pickup>,
     /// Run-level: the Sorting Hall first-aid kit has been taken.
     first_aid_collected: bool,
+    /// Hull restored by the first-aid pouch collected this run; 0.0 before
+    /// collection or after a retry.
+    first_aid_healed: f32,
     /// Run-level: the cleared Vault Reserve reward has been taken.
     vault_reward_collected: bool,
     /// Seconds of active simulation the cast-speed charge still has.
@@ -878,6 +884,7 @@ impl Game {
             optional_rng: 1,
             pickup: None,
             first_aid_collected: false,
+            first_aid_healed: 0.0,
             vault_reward_collected: false,
             cast_boost_time: 0.0,
             pickup_cue: None,
@@ -981,6 +988,7 @@ impl Game {
         self.detour_cleared = false;
         self.pickup = None;
         self.first_aid_collected = false;
+        self.first_aid_healed = 0.0;
         self.vault_reward_collected = false;
         self.cast_boost_time = 0.0;
         self.pickup_cue = None;
@@ -998,10 +1006,6 @@ impl Game {
         self.camera = floor.clamp_camera(floor.entrance);
         self.lull = 0.8;
         self.wave = 0;
-        // A hall owns its encounter records: entering a new hall starts fresh.
-        self.encounter = None;
-        self.delivery_cleared = false;
-        self.detour_cleared = false;
         self.spawn_hall_pickups();
     }
 
@@ -1106,6 +1110,10 @@ impl Game {
     pub fn cast_speed_remaining(&self) -> f32 {
         self.cast_boost_time
     }
+    /// Hull restored by the first-aid pouch collected this run.
+    pub fn first_aid_healed(&self) -> f32 {
+        self.first_aid_healed
+    }
 
     /// The pickup just taken whose label the HUD should show, while timed.
     pub fn pickup_cue(&self) -> Option<PickupKind> {
@@ -1154,7 +1162,9 @@ impl Game {
             PickupKind::FirstAid => {
                 let p = &mut self.player;
                 if p.hp < p.max_hp {
-                    p.hp = (p.hp + FIRST_AID_HEAL).min(p.max_hp);
+                    let healed = (p.hp + FIRST_AID_HEAL).min(p.max_hp) - p.hp;
+                    p.hp += healed;
+                    self.first_aid_healed = healed;
                     self.first_aid_collected = true;
                     self.pickup = None;
                     self.pickup_cue = Some(PickupKind::FirstAid);
@@ -1408,6 +1418,11 @@ impl Game {
         self.camera = Vec2::ZERO;
         self.phase = Phase::Combat;
         // Chambers with a hall start at its entrance instead.
+        // A new chamber visit starts fresh: a leftover encounter must never
+        // leak into a chamber without a hall (the Office's boss arena).
+        self.encounter = None;
+        self.delivery_cleared = false;
+        self.detour_cleared = false;
         self.enter_hall();
     }
 
@@ -1750,6 +1765,7 @@ impl Game {
         let cd = self.cast_cooldown_effective();
         let p = &mut self.player;
         p.cast_cooldown = cd;
+        p.cast_cooldown_set = cd;
         p.strike_windup = false;
         p.attack_pose = Some((EffectKind::Burst, p.facing, 0.0));
         let dir = p.facing;
@@ -2422,7 +2438,8 @@ impl Game {
     }
 
     /// The optional room's roster for a hall: authored, smaller than the
-    /// required encounter's, and drawn from no random stream.
+    /// required encounter's. Positions and strafes draw from the optional-room
+    /// stream, never the run's.
     fn spawn_detour(&mut self) {
         use EnemyKind::{Bailiff as B, Censor as C};
         let roster: &'static [EnemyKind] = match self.chamber {
@@ -4504,6 +4521,7 @@ mod tests {
         clear_chamber(&mut g);
         g.choose(0);
         assert_eq!((g.phase, g.chamber, g.seal_count), (Phase::Combat, 3, 2));
+        assert_eq!(g.passages().count(), 0);
         until_marked(&mut g);
         assert_eq!(g.arrivals[0].kind, EnemyKind::Postmaster);
         g.retry();
@@ -4794,20 +4812,68 @@ mod tests {
     fn retry_restores_pickups_for_the_next_run() {
         let mut g = Game::new(41);
         g.start();
-        // Take the Sorting Hall kit.
-        let kit = g.floor().unwrap().first_aid.expect("kit");
-        g.player.hp = 50.0;
-        walk_to(&mut g, kit);
-        assert_eq!(g.pickup(), None);
-        // Take the Vault Reserve reward too.
+        // Wound the courier in the Sorting Annex with a real blow, then clear
+        // the fight, so the hall kit heals an actual deficit acquired through play.
         let (main, lp, side) = routes(&g);
         walk(&mut g, &main_to(&main, lp[0]));
         walk(&mut g, &side);
         g.step(interact());
-        clear_current(&mut g);
-        walk_to(&mut g, VAULT_REWARD_POS);
-        assert_eq!(g.pickup(), None);
+        assert!(g.in_detour());
+        // Let the authored roster finish emerging, then freeze its attacks so
+        // the fight below is a real kill the courier controls.
+        for _ in 0..300 {
+            if g.enemies.len() == 2 {
+                break;
+            }
+            g.step(idle());
+        }
+        assert_eq!(g.enemies.len(), 2);
+        g.disarm(0);
+        g.disarm(1);
+        // A staged Bailiff lunge lands through the sim: 14 hull gone.
+        let staged = place(&mut g, EnemyKind::Bailiff, Vec2::new(0.55, 0.0));
+        g.enemies[staged].dir = Vec2::new(-1.0, 0.0);
+        g.enemies[staged].begin(S_ACT, 0.28);
+        g.step(idle());
+        assert_eq!(g.player.hp, PLAYER_HP - 14.0);
+        g.disarm(staged);
+        // Clear the annex with real strikes and casts.
+        for _ in 0..4_000 {
+            if g.phase != Phase::Combat {
+                break;
+            }
+            let aim = g
+                .enemies
+                .iter()
+                .map(|e| e.pos)
+                .min_by(|a, b| a.len_sq().total_cmp(&b.len_sq()))
+                .unwrap_or(Vec2::new(1.0, 0.0));
+            g.step(Input {
+                aim,
+                strike: true,
+                cast: true,
+                ..idle()
+            });
+        }
+        assert_eq!(g.phase, Phase::Cleared);
         walk_south(&mut g);
+        // Walk back to the junction, then along the loop, to the kit.
+        let back: Vec<_> = side.iter().rev().skip(1).copied().collect();
+        walk(&mut g, &back);
+        walk(&mut g, &lp);
+        let kit = g.floor().unwrap().first_aid.expect("kit");
+        let healed = g.player.max_hp - g.player.hp;
+        assert_eq!(g.first_aid_healed(), 0.0);
+        walk_to(&mut g, kit);
+        assert_eq!(g.pickup(), None);
+        assert_eq!(g.first_aid_healed(), healed.min(FIRST_AID_HEAL));
+        assert_eq!(g.player.hp, g.player.max_hp);
+        // Take the Vault Reserve reward too.
+        enter_combat(&mut g);
+        clear_chamber(&mut g);
+        g.choose(0);
+        vault_reserve_reward(&mut g);
+        assert!(g.cast_speed_remaining() > 0.0);
 
         g.retry();
         assert_eq!(g.phase, Phase::Explore);
