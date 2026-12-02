@@ -296,16 +296,74 @@ def uv(u, v):
 
 
 # --------------------------------------------------------------- arena
-def arena_base(M, rnd):
-    """Shared floor slab, tiles, border and side walls (all chambers)."""
-    H = 4.2
-    # slab with chamfered vertical edges
+WALL_H = 4.20
+PILE_PITCH = 3.50
+WALL_BAYS = tuple(i * PILE_PITCH / 4 for i in (-3, -1, 1, 3))
+
+
+def _wall_xyz(face, t, d, z):
+    return (WALL_H - d, t, z) if face == "east" else (t, d - WALL_H, z)
+
+
+def _face_box(face, t, d, z, width, depth, height, material, *, name, bev=0):
+    size = (depth, width, height) if face == "east" else (width, depth, height)
+    return box(_wall_xyz(face, t, d, z), size, material, name=name, bev=bev)
+
+
+def _wall_casting(M, wall):
+    """One closed deck: the cap, recessed bed, sill and folded ends share vertices."""
+    # Elevation, depth on a bay, depth on a corner, finish of the face above.
+    section = (
+        (-.030, .000, .000, None),
+        (-.146, .000, .000, "cap"),
+        (-.170, .022, .022, "cap"),
+        (-.189, .164, .039, "reveal"),
+        (-.255, .196, .039, "reveal"),
+        (-.274, .215, .027, "reveal"),
+        (-.694, .215, .027, "reveal"),
+        (-.722, .047, .039, "sill"),
+        (-.746, .025, .025, "sill"),
+        (-.823, .025, .025, "sill"),
+        (-.850, .050, .050, "sill"),
+        (-.930, .110, .110, "rib"),
+    )
     bm = bmesh.new()
-    bmesh.ops.create_cube(bm, size=1.0)
-    bmesh.ops.scale(bm, vec=(2 * H, 2 * H, 0.9), verts=bm.verts)
-    vert = [e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) > 0.5]
-    bmesh.ops.bevel(bm, geom=vert, offset=0.25, segments=1, affect="EDGES")
-    new_obj(bm, "slab", (0, 0, -0.03 - 0.45), (0, 0, 0), M["black"])
+    materials = [M["black"]] + [wall[k] for k in ("cap", "reveal", "corner", "sill", "rib")]
+    slots = {"cap": 1, "reveal": 2, "corner": 3, "sill": 4, "rib": 5}
+    flat = WALL_H - .25
+    # The reveal runs out into a broad shoulder beyond the last main rib.
+    # Keep the blind faces solid up to the existing machinery footings.
+    near = ((-flat, 1), (-3.72, 1), (-3.56, 0), (3.56, 0), (3.72, 1), (flat, 1))
+    blind = ((-flat, 1), (flat, 1))
+    prev = None
+    for z, bay_d, end_d, finish in section:
+        row, corner = [], []
+        for side, stations in enumerate((near, blind, blind, near)):
+            for t, end in stations:
+                d = end_d if end else bay_d
+                # True offset of a 45-degree miter, not a scaled octagon.
+                v = t - math.copysign((S2 - 1) * d, t) if abs(t) == flat else t
+                u = WALL_H - d
+                x, y = ((u, v), (-v, u), (-u, -v), (v, -u))[side]
+                row.append(bm.verts.new((x, y, z)))
+                corner.append(end)
+        if prev is None:
+            bm.faces.new(row)  # original black deck top
+        else:
+            for i in range(len(row)):
+                f = bm.faces.new((prev[i-1], row[i-1], row[i], prev[i]))
+                end = (corner[i-1] or corner[i]) and finish == "reveal"
+                f.material_index = slots["corner" if end else finish]
+        prev = row
+    bm.faces.new(tuple(reversed(prev)))
+    obj = new_obj(bm, "Deck edge casting", (0, 0, 0), (0, 0, 0), materials[0])
+    for material in materials[1:]:
+        obj.data.materials.append(material)
+
+
+def arena_base(M, rnd, wall):
+    """Shared deck casting, tiles, border and inset wall bays."""
+    _wall_casting(M, wall)
     # copper grid base visible in the seams
     bm = bmesh.new()
     bmesh.ops.create_cube(bm, size=1.0)
@@ -359,7 +417,7 @@ def arena_base(M, rnd):
     for s in (-1, 1):
         box((s * 4.17, 0, -0.0145), (0.06, 8.0, 0.029), M["copper"], name="lip")
         box((0, s * 4.17, -0.0145), (8.0, 0.06, 0.029), M["copper"], name="lip")
-        # The buried lip reflects in the copper band without covering the slab's dark seam.
+        # Keep the buried lip's copper reflection without covering the cast cap.
         for loc, size in (
             ((s * 4.1705, 0, -0.04525), (0.061, 8.0, 0.0295)),
             ((0, s * 4.1705, -0.04525), (8.0, 0.061, 0.0295)),
@@ -369,18 +427,13 @@ def arena_base(M, rnd):
             strip.visible_diffuse = False
             strip.visible_shadow = False
 
-    # side walls: copper bands, rivets, riveted plates (faces +x and -y are visible)
-    for z in (-0.12, -0.78):
-        box((4.2, 0, z), (0.05, 8.0, 0.1), M["copper"], name="band")
-        box((0, -4.2, z), (8.0, 0.05, 0.1), M["copper"], name="band")
-    for t in range(-15, 16):
-        p = t * 0.26
-        for z in (-0.12, -0.78):
-            cyl((4.23, p, z), 0.03, 0.03, M["brass"], rot=(0, math.pi / 2, 0), seg=8)
-            cyl((p, -4.23, z), 0.03, 0.03, M["brass"], rot=(math.pi / 2, 0, 0), seg=8)
-    for t in range(-3, 4):
-        box((4.21, t * 1.1, -0.45), (0.03, 0.8, 0.36), M["teal_d"], bev=0.02, name="panel")
-        box((t * 1.1, -4.21, -0.45), (0.8, 0.03, 0.36), M["teal_d"], bev=0.02, name="panel")
+    for face in ("east", "south"):
+        for t in WALL_BAYS:
+            _face_box(face, t, .18, -.485, 1.50, .10, .41, wall["plate"],
+                      bev=.026, name="Rebated pressure plate")
+        for t in (-PILE_PITCH / 2, PILE_PITCH / 2):
+            _face_box(face, t, .151, -.45, .102, .186, .622, wall["rib"],
+                      bev=.017, name="Intermediate mullion")
 
 
 def floor_type(u, v, words, size, material, tracking=1.07):
@@ -424,11 +477,6 @@ def arena_sorting(M, rnd):
     """Sorting Floor only: inscriptions, markings, back/front props and its five
     point lights (three lamp posts, two machinery glows). The Vault and Office
     are lit by the shared suns in arena_backdrop plus their own lights."""
-    # stencilled hull numbers
-    for t in range(-3, 4, 2):
-        text((4.24, t * 1.1, -0.45), "%02d" % (t + 4), 0.22, M["sulfur"], rotz=math.pi / 2, extrude=0.004).rotation_euler = (math.pi / 2, 0, math.pi / 2)
-        text((t * 1.1, -4.24, -0.45), "DL-%d" % (t + 4), 0.2, M["pearl"], extrude=0.004).rotation_euler = (math.pi / 2, 0, 0)
-
     floor_seal(M, "Dead Letter", "THE UNDERTOW POST", "OFFICE  ·  4417")
     for u, v, words, size in (
         (0, 3.7, "Sort by Depth of Loss", .27), (0, -3.7, "Return to Sender", .30),
@@ -715,17 +763,6 @@ def arena_sorting(M, rnd):
     light("POINT", (-1.65, 4.97, 2.45), 28, (1.0, 0.64, 0.37), .55)
     light("POINT", (-5.02, .26, 2.87), 21, (0.43, 0.76, 0.79), .62)
 
-    # low front-edge props (keep <=0.25 tall, outside arena)
-    for k, y in enumerate((-3.2, -1.0, 1.4, 3.3)):
-        cyl((4.5, y, 0.1), 0.12, 0.25, M["brass_d"], seg=10)
-        box((4.5, y + 0.3, 0.08), (0.35, 0.22, 0.16), M["paper"], rot=(0, 0, 0.2 * k), name="sack")
-    for x in (-3.3, -0.8, 1.9, 3.5):
-        cyl((x, -4.5, 0.1), 0.12, 0.25, M["brass_d"], seg=10)
-        box((x + 0.4, -4.5, 0.07), (0.3, 0.3, 0.14), M["rust"], name="crate")
-    # chain between low posts (front)
-    for k in range(10):
-        box((-3.3 + k * 0.28, -4.5, 0.17 - 0.03 * math.sin(k / 9 * math.pi) * 2), (0.1, 0.03, 0.03), M["steel"], name="chain")
-
     # A slice of the next aisle, not a second landmark. Two low receiving
     # pockets beneath the same black rollers; the rest leaves the right crop.
     fx, lo, hi = 9.18, -.74, 2.43
@@ -746,16 +783,54 @@ def arena_sorting(M, rnd):
         box((fx+.19, y, -1.18), (.204, .199, 1.20), blackiron, bev=.022, name="Section foot")
 
 
-def arena_under(M):
-    """Shared supports below the floor."""
+def _bearing_knee(face, t, material):
+    """A load rib with clipped arrises turns into a haunch under the sill."""
+    bm = bmesh.new()
+    prev = None
+    # Top is keyed into the cap; the last section lands inside the pile saddle.
+    for z, front, back, half in (
+        (-.146, .056, .235, .110),
+        (-.207, .028, .236, .110),
+        (-.305, .028, .236, .094),
+        (-.674, .031, .236, .094),
+        (-.739, .038, .243, .110),
+        (-.833, .038, .275, .110),
+        (-.939, .073, .385, .110),
+        (-1.304, .372, .683, .106),
+        (-1.421, .531, .740, .098),
+    ):
+        clip = .022
+        row = [bm.verts.new(_wall_xyz(face, t + dt, d, z)) for dt, d in (
+            (-half, front + clip), (clip - half, front), (half - clip, front),
+            (half, front + clip), (half, back), (-half, back))]
+        if prev is None:
+            bm.faces.new(row)
+        else:
+            for i in range(len(row)):
+                bm.faces.new((prev[i-1], prev[i], row[i], row[i-1]))
+        prev = row
+    bm.faces.new(prev)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    new_obj(bm, "Cast bearing knee", (0, 0, 0), (0, 0, 0), material)
 
-    # underside supports in black water
-    for (x, y) in ((-3.5, -3.5), (3.5, -3.5), (3.5, 3.5), (-3.5, 3.5), (0, -3.5), (3.5, 0), (-3.5, 0), (0, 3.5)):
+
+def arena_under(M, wall):
+    """The two ribs at the nose bear on one saddle, not a doubled column."""
+    for face in ("east", "south"):
+        for t in (-PILE_PITCH, 0, PILE_PITCH):
+            _bearing_knee(face, t, wall["rib"])
+
+    p = PILE_PITCH
+    for x, y in ((-p, -p), (p, -p), (p, p), (-p, p), (0, -p), (p, 0), (-p, 0), (0, p)):
         box((x, y, -2.6), (0.5, 0.5, 4.2), M["rust"], name="strut")
-        box((x, y, -1.0), (0.7, 0.7, 0.14), M["copper"], name="strut_cap")
+        if x == p or y == -p:
+            box((x, y, -1.383), (.664, .664, .179), wall["saddle"], bev=.026, name="Pile saddle")
+            box((x, y, -1.483), (.574, .574, .093), wall["rib"], bev=.016, name="Saddle neck")
+        else:
+            box((x, y, -1.0), (0.7, 0.7, 0.14), M["copper"], name="strut_cap")
     # hanging cables below front
     for x in (-2.5, 1.3, 3.7):
-        beam((x, -4.25, -0.7), (x + 0.2, -4.4, -3.5), 0.03, M["black"])
+        beam((x, -WALL_H + .11, -.78), (x + 0.2, -4.4, -3.5), 0.03, M["black"])
 
 
 def arena_backdrop(M, rnd):
@@ -1317,18 +1392,20 @@ def arena_scene(engine):
 def bake_arena(engine):
     import runpy
     tools = os.path.join(ROOT, "tools")
-    # Sorting Floor keeps its original draw order (floor, sorting props, backdrop)
+    wall_style = runpy.run_path(os.path.join(tools, "arena_wall_style.py"), init_globals=globals())
     chambers = (
-        ("arena.png", arena_sorting),
-        ("arena_vault.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_vault.py"), init_globals=globals())["build"](M)),
-        ("arena_office.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_office.py"), init_globals=globals())["build"](M)),
+        ("sorting", "arena.png", arena_sorting),
+        ("vault", "arena_vault.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_vault.py"), init_globals=globals())["build"](M)),
+        ("office", "arena_office.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_office.py"), init_globals=globals())["build"](M)),
     )
-    for out, chamber in chambers:
+    for chamber, out, landmarks in chambers:
         M = arena_scene(engine)
         rnd = random.Random(7)
-        arena_base(M, rnd)
-        chamber(M, rnd)
-        arena_under(M)
+        wall = wall_style["style"](M, chamber)
+        arena_base(M, rnd, wall)
+        wall_style["dress"](M, chamber, _face_box, WALL_BAYS)
+        landmarks(M, rnd)
+        arena_under(M, wall)
         arena_backdrop(M, rnd)
         render(os.path.join(OUT, out))
 
