@@ -50,6 +50,18 @@ pub const SPAWN_WARNING: f32 = 0.9;
 /// Hull repaired on entering the next chamber, capped at max hull.
 pub const HEAL_BETWEEN_CHAMBERS: f32 = 25.0;
 /// Authored strike combo: (damage, range, cos_arc, cooldown, knockback).
+/// Pickups: once-per-run world items collected on contact.
+const FIRST_AID_HEAL: f32 = 30.0;
+const PICKUP_RADIUS: f32 = 0.45;
+/// Cast-speed charge: cast cooldown multiplier for `CAST_CHARGE_SECONDS` of
+/// active simulation, composing with endorsed cooldown cards.
+const CAST_CHARGE_MULT: f32 = 0.65;
+const CAST_CHARGE_SECONDS: f32 = 20.0;
+/// Seconds the collected pickup's label stays on the HUD.
+const PICKUP_CUE_TIME: f32 = 2.0;
+/// The cleared Vault Reserve reward, opposite the return door, clear of the
+/// arrival point and both door thresholds.
+const VAULT_REWARD_POS: Vec2 = Vec2::new(0.0, 2.75);
 const STRIKE_STEPS: [(f32, f32, f32, f32, f32); 3] = [
     (14.0, 1.55, 0.5, 0.30, 0.3),
     (15.0, 1.6, 0.5, 0.30, 0.35),
@@ -144,6 +156,16 @@ impl Mul<f32> for Vec2 {
 fn clamp_arena(p: Vec2, r: f32) -> Vec2 {
     let m = ARENA - r;
     Vec2::new(p.x.clamp(-m, m), p.y.clamp(-m, m))
+}
+/// Smallest distance from `p` to the segment `a`-`b`.
+fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = if ab.len_sq() == 0.0 {
+        0.0
+    } else {
+        ((p - a).dot(ab) / ab.len_sq()).clamp(0.0, 1.0)
+    };
+    (a + ab * t - p).len()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -676,6 +698,19 @@ pub struct Effect {
     pub duration: f32,
     pub radius: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickupKind {
+    /// Sorting Hall first-aid kit: heals `FIRST_AID_HEAL`, not consumed at full hull.
+    FirstAid,
+    /// Cleared Vault Reserve reward: cast cooldown charge.
+    CastSpeed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pickup {
+    pub kind: PickupKind,
+    pub pos: Vec2,
+}
 
 pub struct Game {
     pub phase: Phase,
@@ -725,6 +760,17 @@ pub struct Game {
     /// Detached random stream for optional rooms; play never touches `rng` or
     /// `formation_rng` for them.
     optional_rng: u64,
+    /// The pickup waiting in the current world (hall or cleared chamber), if any.
+    pickup: Option<Pickup>,
+    /// Run-level: the Sorting Hall first-aid kit has been taken.
+    first_aid_collected: bool,
+    /// Run-level: the cleared Vault Reserve reward has been taken.
+    vault_reward_collected: bool,
+    /// Seconds of active simulation the cast-speed charge still has.
+    cast_boost_time: f32,
+    /// The pickup just taken, for the HUD label, while `pickup_cue_time` runs.
+    pickup_cue: Option<PickupKind>,
+    pickup_cue_time: f32,
 }
 
 /// The persistent encounter record a chamber visit belongs to: the required
@@ -830,6 +876,12 @@ impl Game {
             delivery_cleared: false,
             detour_cleared: false,
             optional_rng: 1,
+            pickup: None,
+            first_aid_collected: false,
+            vault_reward_collected: false,
+            cast_boost_time: 0.0,
+            pickup_cue: None,
+            pickup_cue_time: 0.0,
         };
         g.reseed();
         g
@@ -927,6 +979,12 @@ impl Game {
         self.source_door = DoorKind::Stop;
         self.delivery_cleared = false;
         self.detour_cleared = false;
+        self.pickup = None;
+        self.first_aid_collected = false;
+        self.vault_reward_collected = false;
+        self.cast_boost_time = 0.0;
+        self.pickup_cue = None;
+        self.pickup_cue_time = 0.0;
     }
 
     /// Put the courier at the entrance of the current chamber's hall, if it has one.
@@ -944,6 +1002,7 @@ impl Game {
         self.encounter = None;
         self.delivery_cleared = false;
         self.detour_cleared = false;
+        self.spawn_hall_pickups();
     }
 
     /// Start the chamber visit behind `kind`'s hall door. A room cleared
@@ -972,6 +1031,14 @@ impl Game {
         self.arrivals.clear();
         self.shots.clear();
         self.effects.clear();
+        self.pickup = None;
+        if kind == Encounter::Detour && cleared && self.chamber == 2 && !self.vault_reward_collected
+        {
+            self.pickup = Some(Pickup {
+                kind: PickupKind::CastSpeed,
+                pos: VAULT_REWARD_POS,
+            });
+        }
         self.wave = 0;
         self.lull = if cleared { f32::INFINITY } else { 0.8 };
     }
@@ -1014,13 +1081,104 @@ impl Game {
         self.lull = 0.8;
         self.wave = 0;
         self.encounter = None;
+        self.spawn_hall_pickups();
+    }
+    /// The cast cooldown multiplier the current charge applies.
+    fn cast_charge_mult(&self) -> f32 {
+        if self.cast_boost_time > 0.0 {
+            CAST_CHARGE_MULT
+        } else {
+            1.0
+        }
+    }
+
+    /// The cast cooldown a cast installs now: endorsed rate times any charge.
+    /// The actual effective countdown base the HUD and reticle show.
+    pub fn cast_cooldown_effective(&self) -> f32 {
+        self.player.cast_cooldown_max * self.cast_charge_mult()
+    }
+
+    /// The pickup waiting in the current world, if any.
+    pub fn pickup(&self) -> Option<Pickup> {
+        self.pickup
+    }
+    /// Seconds of active simulation the cast-speed charge still has.
+    pub fn cast_speed_remaining(&self) -> f32 {
+        self.cast_boost_time
+    }
+
+    /// The pickup just taken whose label the HUD should show, while timed.
+    pub fn pickup_cue(&self) -> Option<PickupKind> {
+        self.pickup_cue
+    }
+
+    /// Advance the cast charge and collection-cue timers with the sim clock.
+    fn tick_pickup_timers(&mut self) {
+        if self.cast_boost_time > 0.0 {
+            self.cast_boost_time = (self.cast_boost_time - DT).max(0.0);
+        }
+        if self.pickup_cue_time > 0.0 {
+            self.pickup_cue_time -= DT;
+            if self.pickup_cue_time <= 0.0 {
+                self.pickup_cue = None;
+            }
+        }
+    }
+
+    /// Populate the hall with its once-per-run pickup, if any.
+    fn spawn_hall_pickups(&mut self) {
+        self.pickup = None;
+        let Some(floor) = floor_for(self.chamber) else {
+            return;
+        };
+        if let Some(pos) = floor.first_aid {
+            if !self.first_aid_collected {
+                self.pickup = Some(Pickup {
+                    kind: PickupKind::FirstAid,
+                    pos,
+                });
+            }
+        }
+    }
+
+    /// Collect the pickup the courier crossed this tick, walking or dashing.
+    fn collect_pickups(&mut self, from: Vec2) {
+        let to = self.player.pos;
+        let Some(pu) = self.pickup else {
+            return;
+        };
+        if dist_to_segment(pu.pos, from, to) >= PLAYER_RADIUS + PICKUP_RADIUS {
+            return;
+        }
+        match pu.kind {
+            PickupKind::FirstAid => {
+                let p = &mut self.player;
+                if p.hp < p.max_hp {
+                    p.hp = (p.hp + FIRST_AID_HEAL).min(p.max_hp);
+                    self.first_aid_collected = true;
+                    self.pickup = None;
+                    self.pickup_cue = Some(PickupKind::FirstAid);
+                    self.pickup_cue_time = PICKUP_CUE_TIME;
+                }
+            }
+            PickupKind::CastSpeed => {
+                self.cast_boost_time = CAST_CHARGE_SECONDS;
+                self.vault_reward_collected = true;
+                self.pickup = None;
+                self.pickup_cue = Some(PickupKind::CastSpeed);
+                self.pickup_cue_time = PICKUP_CUE_TIME;
+            }
+        }
     }
 
     /// One tick in a cleared chamber: walk and dash only, then the return and
     /// onward doors.
     fn cleared_step(&mut self, input: &Input, interact_edge: bool) {
         self.time += DT;
+        self.tick_pickup_timers();
+        let before = self.player.pos;
         self.update_player(input);
+        self.collect_pickups(before);
         self.update_shots();
         self.age_effects();
         if !interact_edge {
@@ -1129,8 +1287,10 @@ impl Game {
             return;
         };
         self.time += DT;
+        self.tick_pickup_timers();
         let before = self.player.pos;
         self.update_player(input);
+        self.collect_pickups(before);
         self.age_effects();
         let velocity = (self.player.pos - before) * (1.0 / DT);
         let mut ahead = velocity * CAMERA_LOOKAHEAD;
@@ -1198,6 +1358,7 @@ impl Game {
             }
         }
         self.time += DT;
+        self.tick_pickup_timers();
         self.update_player(&input);
         self.update_enemies();
         self.update_shots();
@@ -1281,10 +1442,18 @@ impl Game {
         self.mods = mods;
         self.player.hp = hp;
         self.player.max_hp = max_hp;
-        self.player.dash_cooldown_max = dash_cooldown_max(&self.mods);
-        self.player.cast_cooldown_max = cast_cooldown_max(&self.mods);
-        self.player.dash_cooldown = self.player.dash_cooldown.min(self.player.dash_cooldown_max);
-        self.player.cast_cooldown = self.player.cast_cooldown.min(self.player.cast_cooldown_max);
+        // Only an endorsement that lowers a cap may shorten that active
+        // cooldown; other endorsements leave running timers untouched.
+        if matches!(boon, Boon::SlipstreamTag) {
+            self.player.dash_cooldown_max = dash_cooldown_max(&self.mods);
+            self.player.dash_cooldown =
+                self.player.dash_cooldown.min(self.player.dash_cooldown_max);
+        }
+        if matches!(boon, Boon::QuickDelivery) {
+            self.player.cast_cooldown_max = cast_cooldown_max(&self.mods);
+            self.player.cast_cooldown =
+                self.player.cast_cooldown.min(self.player.cast_cooldown_max);
+        }
     }
 
     /// Read-only concrete current -> resulting effect of taking `boon` now.
@@ -1325,8 +1494,8 @@ impl Game {
                 },
             },
             Boon::QuickDelivery => BoonPreview::CastCooldown(Change {
-                before: cast_cooldown_max(&cur),
-                after: cast_cooldown_max(&next),
+                before: cast_cooldown_max(&cur) * self.cast_charge_mult(),
+                after: cast_cooldown_max(&next) * self.cast_charge_mult(),
             }),
             Boon::SlipstreamTag => BoonPreview::Dash {
                 cooldown: Change {
@@ -1578,8 +1747,9 @@ impl Game {
     }
 
     fn do_cast(&mut self) {
+        let cd = self.cast_cooldown_effective();
         let p = &mut self.player;
-        p.cast_cooldown = p.cast_cooldown_max;
+        p.cast_cooldown = cd;
         p.strike_windup = false;
         p.attack_pose = Some((EffectKind::Burst, p.facing, 0.0));
         let dir = p.facing;
@@ -2284,6 +2454,12 @@ impl Game {
             }
             Encounter::Detour => {
                 self.detour_cleared = true;
+                if self.chamber == 2 && !self.vault_reward_collected {
+                    self.pickup = Some(Pickup {
+                        kind: PickupKind::CastSpeed,
+                        pos: VAULT_REWARD_POS,
+                    });
+                }
             }
         }
         self.phase = Phase::Cleared;
@@ -2514,6 +2690,26 @@ mod tests {
             Phase::Choice,
             "the onward doorway opened the offer"
         );
+    }
+    /// Collect the Vault Reserve reward by walking the real routes and clearing
+    /// the real roster, then enter the Vault chamber through its stop door.
+    fn vault_reserve_reward(g: &mut Game) {
+        let (main, lp, side) = routes(g);
+        walk(g, &main_to(&main, lp[0]));
+        walk(g, &side);
+        g.step(interact());
+        assert!(g.in_detour());
+        clear_current(g);
+        assert_eq!(g.phase, Phase::Cleared);
+        walk_to(g, VAULT_REWARD_POS);
+        assert_eq!(g.pickup(), None);
+        assert!(g.cast_speed_remaining() > 0.0);
+        walk_south(g);
+        let back: Vec<_> = side.iter().rev().skip(1).copied().collect();
+        walk(g, &back);
+        walk(g, &main_from(&main, lp[0]));
+        g.step(interact());
+        assert_eq!(g.phase, Phase::Combat);
     }
 
     #[test]
@@ -4415,5 +4611,369 @@ mod tests {
         g.player.hp = 70.0;
         g.skip_drill();
         assert_eq!((g.kills, g.player.hp), (2, 70.0));
+    }
+    // ------------------------------------------------------------ pickups
+
+    /// Step straight at `target` until close, in any phase that moves.
+    fn walk_to(g: &mut Game, target: Vec2) {
+        for _ in 0..2_000 {
+            let to = target - g.player.pos;
+            if to.len() < 0.05 {
+                return;
+            }
+            g.step(Input {
+                movement: to.norm(),
+                aim: target,
+                ..idle()
+            });
+        }
+        panic!("could not reach {target:?} from {:?}", g.player.pos);
+    }
+
+    #[test]
+    fn first_aid_sits_in_the_sorting_hall_and_heals_on_contact() {
+        let mut g = Game::new(17);
+        g.start();
+        let floor = g.floor().expect("a run starts in the Sorting Hall");
+        let kit = floor.first_aid.expect("Sorting Hall has a first-aid kit");
+        // Placement clearance: walkable floor, away from both encounter doors.
+        assert!(standable(floor, kit, PLAYER_RADIUS), "kit inside geometry");
+        for d in &floor.doors {
+            let slack = PLAYER_RADIUS + 0.1;
+            let outside = kit.x < d.min.x - slack
+                || kit.x > d.max.x + slack
+                || kit.y < d.min.y - slack
+                || kit.y > d.max.y + slack;
+            assert!(outside, "first-aid kit inside {d:?}");
+        }
+        // Not consumed at full hull.
+        walk(&mut g, &[kit]);
+        assert_eq!(
+            g.pickup(),
+            Some(Pickup {
+                kind: PickupKind::FirstAid,
+                pos: kit
+            })
+        );
+        assert_eq!(g.player.hp, PLAYER_HP);
+        assert_eq!(g.pickup_cue(), None);
+
+        // Return damaged: the kit is still waiting and heals.
+        g.player.hp = 60.0;
+        g.player.pos = floor.entrance;
+        walk_to(&mut g, kit);
+        assert_eq!(g.pickup(), None);
+        assert_eq!(g.player.hp, 90.0);
+        assert_eq!(g.pickup_cue(), Some(PickupKind::FirstAid));
+
+        // The cue is timed out of the simulation.
+        let ticks = (PICKUP_CUE_TIME / DT).ceil() as usize + 2;
+        for _ in 0..ticks {
+            g.step(idle());
+        }
+        assert_eq!(g.pickup_cue(), None);
+    }
+
+    #[test]
+    fn first_aid_survives_a_detour_and_heals_on_the_return() {
+        let mut g = Game::new(23);
+        g.start();
+        let (main, lp, side) = routes(&g);
+        let kit = g.floor().unwrap().first_aid.expect("Sorting Hall kit");
+        // Take damage inside the annex, then come back for the kit.
+        walk(&mut g, &main_to(&main, lp[0]));
+        walk(&mut g, &side);
+        g.step(interact());
+        assert!(g.in_detour());
+        g.player.hp = 40.0;
+        clear_current(&mut g);
+        // Clearing refills the hull; restore the detour damage before the return
+        // so the kit still has healing to do.
+        g.player.hp = 40.0;
+        walk_south(&mut g);
+        assert_eq!(g.phase, Phase::Explore);
+        assert_eq!(
+            g.pickup(),
+            Some(Pickup {
+                kind: PickupKind::FirstAid,
+                pos: kit
+            })
+        );
+        let back: Vec<_> = side.iter().rev().skip(1).copied().collect();
+        walk(&mut g, &back);
+        walk(&mut g, &[Vec2::new(19.0, 2.8)]);
+        walk_to(&mut g, kit);
+        assert_eq!(g.player.hp, 70.0);
+        assert_eq!(g.pickup(), None);
+    }
+
+    #[test]
+    fn vault_reward_appears_only_in_the_cleared_vault_reserve_and_collects_once() {
+        let mut g = hall_game(2);
+        assert_eq!(g.pickup(), None, "no pickup in the Vault Stacks hall");
+        let (main, lp, side) = routes(&g);
+        walk(&mut g, &main_to(&main, lp[0]));
+        walk(&mut g, &side);
+        g.step(interact());
+        assert!(g.in_detour());
+        assert_eq!(g.pickup(), None, "no reward during the fight");
+        clear_current(&mut g);
+        assert_eq!(g.phase, Phase::Cleared);
+        // Opposite the return door, clear of both thresholds and the arrival point.
+        let r = VAULT_REWARD_POS;
+        assert!(r.y < ARENA - DOOR_DEPTH - 0.3, "clear of the onward door");
+        assert!(r.y > -ARENA + DOOR_DEPTH + 0.3, "clear of the return door");
+        assert!(r.x.abs() <= ARENA - PLAYER_RADIUS);
+        assert!((r - Vec2::ZERO).len() >= 2.0, "away from the arrival point");
+        assert_eq!(
+            g.pickup(),
+            Some(Pickup {
+                kind: PickupKind::CastSpeed,
+                pos: r
+            })
+        );
+        walk_to(&mut g, r);
+        assert_eq!(g.pickup(), None);
+        assert_eq!(g.pickup_cue(), Some(PickupKind::CastSpeed));
+        assert!(g.cast_speed_remaining() > 0.0);
+        assert!(g.cast_speed_remaining() <= CAST_CHARGE_SECONDS);
+
+        // Re-entering the cleared reserve shows no reward: taken for the run.
+        walk_south(&mut g);
+        walk(&mut g, &side[side.len() - 1..]);
+        g.step(interact());
+        assert_eq!(g.phase, Phase::Cleared);
+        assert_eq!(g.pickup(), None);
+    }
+
+    #[test]
+    fn dashing_over_a_pickup_collects_it() {
+        let mut g = Game::new(31);
+        g.start();
+        let floor = g.floor().unwrap();
+        let kit = floor.first_aid.expect("Sorting Hall kit");
+        // A standable start on the aisle left of the kit, reached by walking
+        // along the main route instead of placing the courier.
+        let start = Vec2::new(7.5, kit.y);
+        assert!(
+            standable(floor, start, PLAYER_RADIUS),
+            "start inside geometry"
+        );
+        let main = route_of(&g, "main");
+        walk(&mut g, &main_to(&main, Vec2::new(start.x, 2.8)));
+        walk(&mut g, &[start]);
+        assert!(
+            (g.player.pos - start).len() < 0.1,
+            "reached the standable start"
+        );
+        // Dash along +X: the line crosses the kit, unlike a dash toward the origin.
+        g.player.hp = 80.0;
+        let mut got = false;
+        for _ in 0..40 {
+            g.step(Input {
+                dash: true,
+                movement: Vec2::new(1.0, 0.0),
+                aim: Vec2::new(20.0, kit.y),
+                ..idle()
+            });
+            if g.pickup().is_none() {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "a dash over the kit should collect it");
+        assert!(
+            (g.player.pos - kit).len() < PLAYER_RADIUS + PICKUP_RADIUS,
+            "the dash travelled through the pickup"
+        );
+        assert_eq!(g.player.hp, PLAYER_HP, "the kit healed the dash");
+        assert_eq!(g.pickup_cue(), Some(PickupKind::FirstAid));
+    }
+
+    #[test]
+    fn retry_restores_pickups_for_the_next_run() {
+        let mut g = Game::new(41);
+        g.start();
+        // Take the Sorting Hall kit.
+        let kit = g.floor().unwrap().first_aid.expect("kit");
+        g.player.hp = 50.0;
+        walk_to(&mut g, kit);
+        assert_eq!(g.pickup(), None);
+        // Take the Vault Reserve reward too.
+        let (main, lp, side) = routes(&g);
+        walk(&mut g, &main_to(&main, lp[0]));
+        walk(&mut g, &side);
+        g.step(interact());
+        clear_current(&mut g);
+        walk_to(&mut g, VAULT_REWARD_POS);
+        assert_eq!(g.pickup(), None);
+        walk_south(&mut g);
+
+        g.retry();
+        assert_eq!(g.phase, Phase::Explore);
+        assert_eq!(
+            g.pickup(),
+            Some(Pickup {
+                kind: PickupKind::FirstAid,
+                pos: kit
+            })
+        );
+        assert_eq!(g.cast_speed_remaining(), 0.0);
+
+        // The cleared Vault Reserve pays out again this run.
+        enter_combat(&mut g);
+        clear_chamber(&mut g);
+        g.choose(0);
+        let (main, lp, side) = routes(&g);
+        walk(&mut g, &main_to(&main, lp[0]));
+        walk(&mut g, &side);
+        g.step(interact());
+        clear_current(&mut g);
+        assert_eq!(
+            g.pickup(),
+            Some(Pickup {
+                kind: PickupKind::CastSpeed,
+                pos: VAULT_REWARD_POS
+            })
+        );
+    }
+
+    #[test]
+    fn cast_charge_composes_with_quick_delivery_and_expires_back_to_endorsed_rate() {
+        // Measure the baseline rate a real cast installs before any endorsement.
+        let mut g = Game::new(53);
+        g.start();
+        enter_combat(&mut g);
+        g.player.cast_cooldown = 0.0;
+        g.step(Input {
+            cast: true,
+            ..idle()
+        });
+        let base = g.player.cast_cooldown;
+        assert_near(base, BASE_CAST_COOLDOWN, "baseline cast rate");
+        clear_chamber(&mut g);
+        assert_eq!(g.phase, Phase::Choice);
+
+        // Seed 53 offers Quick Delivery; make the selection mandatory.
+        let qd = g
+            .choices
+            .iter()
+            .position(|&b| b == Boon::QuickDelivery)
+            .expect("seed 53 offers Quick Delivery");
+        let BoonPreview::CastCooldown(pre) = g.boon_preview(Boon::QuickDelivery) else {
+            panic!()
+        };
+        assert_near(
+            pre.before,
+            base,
+            "preview before matches the measured pre-endorsement cast",
+        );
+        let preview_after = pre.after;
+        g.choose(qd);
+
+        // Collect the Vault Reserve reward for real, then carry the charge into
+        // the delivery combat that follows the return.
+        vault_reserve_reward(&mut g);
+        // Prepare a calm arena so real casts install their rates uninterrupted.
+        g.lull = f32::INFINITY;
+
+        // A real cast installs the composed rate while the charge runs.
+        g.player.cast_cooldown = 0.0;
+        g.step(Input {
+            cast: true,
+            ..idle()
+        });
+        let boosted = g.player.cast_cooldown;
+        // The charge lasts 20 s of active simulation, then the endorsed rate returns.
+        let ticks = (CAST_CHARGE_SECONDS / DT).ceil() as usize + 5;
+        for _ in 0..ticks {
+            g.step(idle());
+        }
+        assert_eq!(g.cast_speed_remaining(), 0.0);
+        g.player.cast_cooldown = 0.0;
+        g.step(Input {
+            cast: true,
+            ..idle()
+        });
+        let endorsed = g.player.cast_cooldown;
+
+        // The charge makes the cast interval 35% shorter than the equivalent
+        // unboosted cast, as the card states. Compare the two measured casts
+        // against each other, not against recomputed production values.
+        assert_near(
+            boosted,
+            endorsed * 0.65,
+            "boosted cast interval is 35% shorter",
+        );
+        assert_near(
+            preview_after,
+            endorsed,
+            "preview after matches the measured post-expiry cast",
+        );
+    }
+
+    #[test]
+    fn cast_charge_preserves_an_in_progress_cooldown() {
+        // Collect the Vault reward by route, then enter the Vault chamber with
+        // the charge running and a quiet arena.
+        let mut g = Game::new(53);
+        g.start();
+        enter_combat(&mut g);
+        clear_chamber(&mut g);
+        g.choose(0);
+        vault_reserve_reward(&mut g);
+        g.lull = f32::INFINITY;
+
+        // Wait until the charge has under one tick left, then cast on the last
+        // boosted tick: the fresh cooldown installs at the boosted rate.
+        while g.cast_speed_remaining() > 2.0 * DT {
+            g.step(idle());
+        }
+        g.player.cast_cooldown = 0.0;
+        g.step(Input {
+            cast: true,
+            ..idle()
+        });
+        let installed = g.player.cast_cooldown;
+        assert!(installed < BASE_CAST_COOLDOWN, "the cast ran boosted");
+
+        // Stepping across expiry only advances the clock: the running countdown
+        // loses exactly one tick, neither reset nor extended.
+        g.step(idle());
+        assert_eq!(g.cast_speed_remaining(), 0.0);
+        assert_near(
+            g.player.cast_cooldown,
+            installed - DT,
+            "expiry leaves the timer alone",
+        );
+    }
+
+    #[test]
+    fn cast_charge_freezes_in_choice_and_other_inert_phases() {
+        // Collect the Vault reward by route, clear the Vault roster for real,
+        // and arrive at the endorsement Choice while the charge still runs.
+        let mut g = Game::new(53);
+        g.start();
+        enter_combat(&mut g);
+        clear_chamber(&mut g);
+        g.choose(0);
+        vault_reserve_reward(&mut g);
+        clear_current(&mut g);
+        assert_eq!(g.phase, Phase::Cleared);
+        walk_north(&mut g);
+        assert_eq!(g.phase, Phase::Choice);
+        let remaining = g.cast_speed_remaining();
+        assert!(
+            remaining > 0.0,
+            "cleared fast enough for the charge to persist"
+        );
+        for _ in 0..600 {
+            g.step(idle());
+        }
+        assert_eq!(
+            g.cast_speed_remaining(),
+            remaining,
+            "Choice must not tick the charge"
+        );
     }
 }

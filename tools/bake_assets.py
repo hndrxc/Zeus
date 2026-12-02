@@ -838,12 +838,12 @@ FLOOR_SS = 2
 def load_floor(path):
     """Read the gameplay layout. Preserve block line order for the runtime atlas."""
     path = Path(path)
-    layout = SimpleNamespace(blocks=[], doors={}, routes={}, views={})
+    layout = SimpleNamespace(blocks=[], doors={}, routes={}, views={}, pickups={})
     arity = {"floor": 1, "image": 4, "bounds": 4, "entrance": 4, "landmark": 2,
-             "block": 6, "door": 5, "view": 3}
+             "block": 6, "door": 5, "pickup": 3, "view": 3}
     named = {"block": ("wall", "counter", "table", "rack", "stack", "railing", "landmark"),
              "door": ("stop", "side"), "route": ("main", "loop", "side"),
-             "view": ("arrival", "junction", "return")}
+             "pickup": ("first_aid",), "view": ("arrival", "junction", "return")}
     singles = {"floor", "image", "bounds", "entrance", "landmark"}
     seen = set()
     line_no = 0

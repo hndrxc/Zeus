@@ -6,6 +6,8 @@ image 2080 1420 250 680
 bounds 0 0 22 14
 entrance 1.2 2.8 1 0
 landmark 13.9 10.7
+# First-aid kit on the floor between the front counters; game pickup.
+pickup first_aid 9.7 1.35
 
 # Far walls: the back of the cutaway, tall, never in front of walkable floor.
 # Public doors open in the left wall between y 1.8 and 3.8.

@@ -62,7 +62,7 @@ def font(size, mono=False):
 
 
 def parse(path):
-    f = {"blocks": [], "doors": {}, "routes": {}, "views": {}}
+    f = {"blocks": [], "doors": {}, "routes": {}, "views": {}, "pickups": {}}
     with open(path, encoding="utf-8") as fh:
         for raw in fh:
             line = raw.split("#", 1)[0].split()
@@ -79,6 +79,8 @@ def parse(path):
                 f["entrance"] = tuple(float(v) for v in a[:4])
             elif key == "landmark":
                 f["landmark"] = (float(a[0]), float(a[1]))
+            elif key == "pickup":
+                f["pickups"][a[0]] = (float(a[1]), float(a[2]))
             elif key == "block":
                 f["blocks"].append((a[0],) + tuple(float(v) for v in a[1:6]))
             elif key == "door":
@@ -253,6 +255,18 @@ def render(f):
     d.polygon([(lp[0], lp[1] - 12), (lp[0] + 12, lp[1]), (lp[0], lp[1] + 12), (lp[0] - 12, lp[1])],
               fill=(255, 215, 90, 255), outline=INK)
     label(d, (lp[0], lp[1] - 18), "LANDMARK", mid, (255, 215, 90), anchor="md")
+    # First-aid kit (game pickup) at its actual coordinate.
+    for _name, (ax, ay) in f["pickups"].items():
+        ap = pt(ax, ay)
+        col = (250, 120, 150, 255)
+        d.polygon([(ap[0] - 4, ap[1] - 12), (ap[0] + 4, ap[1] - 12),
+                   (ap[0] + 4, ap[1] - 4), (ap[0] + 12, ap[1] - 4),
+                   (ap[0] + 12, ap[1] + 4), (ap[0] + 4, ap[1] + 4),
+                   (ap[0] + 4, ap[1] + 12), (ap[0] - 4, ap[1] + 12),
+                   (ap[0] - 4, ap[1] + 4), (ap[0] - 12, ap[1] + 4),
+                   (ap[0] - 12, ap[1] - 4), (ap[0] - 4, ap[1] - 4)],
+              fill=col, outline=INK)
+        label(d, (ap[0], ap[1] - 22), "FIRST AID", mid, (255, 170, 190), anchor="md")
 
     loop = f["routes"].get("loop", [])
     if loop:

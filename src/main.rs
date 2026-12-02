@@ -20,8 +20,8 @@ use gpui::{
 };
 
 use engine::{
-    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, Vec2, CHAMBERS,
-    HEAL_BETWEEN_CHAMBERS,
+    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, PickupKind,
+    Vec2, CHAMBERS, HEAL_BETWEEN_CHAMBERS,
 };
 use settings::{Settings, SettingsStore};
 
@@ -47,6 +47,10 @@ const SERIF: &str = "Georgia";
 const STEP: f32 = 1.0 / 60.0;
 const MAX_FRAME: f32 = 0.1;
 const MAX_STEPS_PER_TICK: u32 = 4;
+// Cast-charge boost: duration in active simulation seconds and its cooldown
+// multiplier (mirrors the engine's constants).
+const CAST_BOOST_SECONDS: f32 = 20.0;
+const CAST_BOOST_MULT: f32 = 0.65;
 
 #[derive(Clone, Copy)]
 struct Metrics {
@@ -1084,6 +1088,9 @@ impl Shell {
             );
         }
 
+        let charge = self.game.cast_speed_remaining();
+        let cue = self.game.pickup_cue();
+
         div()
             .absolute()
             .top(px(18.0))
@@ -1094,7 +1101,62 @@ impl Shell {
             .gap(px(8.0))
             .child(hull_card)
             .child(abilities_row)
+            // Cast-charge boost: remaining simulation seconds and a depleting
+            // gauge, only while the boost is actually active.
+            .when(charge > 0.0, |hud| {
+                let frac = (charge / CAST_BOOST_SECONDS).clamp(0.0, 1.0);
+                hud.child(
+                    hud_card()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .w(px(104.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_color(rgb(BRASS))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .justify_between()
+                                .child(mono("CAST CHARGE", 9.0, PEARL_DIM))
+                                .child(
+                                    mono(format!("{:.1}s", charge), 12.0, BRASS)
+                                        .font_weight(FontWeight::BOLD),
+                                ),
+                        )
+                        .child(gauge(frac, BRASS)),
+                )
+            })
             .when(!self.boons.is_empty(), |hud| hud.child(endorsements))
+            // Collection cue: brief notice straight from the engine while a
+            // pickup was just taken. No status when nothing was collected.
+            .when(cue.is_some(), |hud| {
+                let p = &self.game.player;
+                let (title, sub) = match cue.unwrap() {
+                    PickupKind::FirstAid => {
+                        // Capped at max hull: the full +30 wasn't granted.
+                        let capped = p.hp >= p.max_hp;
+                        (
+                            "FIRST AID",
+                            if capped { "HULL REPAIRED" } else { "+30 HULL" },
+                        )
+                    }
+                    PickupKind::CastSpeed => ("CAST BOOST", "FASTER CASTS"),
+                };
+                hud.child(
+                    hud_card()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_color(rgb(BRASS))
+                        .child(mono(title, 10.0, GLOW).font_weight(FontWeight::BOLD))
+                        .child(mono(sub, 11.0, PEARL).font_weight(FontWeight::BOLD)),
+                )
+            })
     }
 
     /// Top-center HUD: BotW-style cinematic boss health bar when the Postmaster is present.
@@ -1647,6 +1709,19 @@ impl Shell {
                     11.0,
                     PEARL_DIM,
                 ));
+
+            let charge = self.game.cast_speed_remaining();
+            if charge > 0.0 {
+                panel = panel.child(mono(
+                    format!(
+                        "CAST CHARGE ACTIVE \u{00b7} {:.0}% COOLDOWN \u{00b7} {:.1}s REMAINING",
+                        CAST_BOOST_MULT * 100.0,
+                        charge
+                    ),
+                    10.0,
+                    BRASS,
+                ));
+            }
 
             if !self.boons.is_empty() {
                 let mut list = div()

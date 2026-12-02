@@ -15,8 +15,8 @@ use gpui::{
 };
 
 use crate::engine::{
-    EffectKind, Enemy, EnemyKind, Game, Passage, PassageKind, Phase, Vec2, ARENA, ATT_CHARGE,
-    ATT_FAN, ATT_RING, ATT_SUMMON, SHOCKWAVE_BOLTS,
+    EffectKind, Enemy, EnemyKind, Game, Passage, PassageKind, Phase, Pickup, PickupKind, Vec2,
+    ARENA, ATT_CHARGE, ATT_FAN, ATT_RING, ATT_SUMMON, SHOCKWAVE_BOLTS,
 };
 use crate::floor::{floor_for, Block, Floor};
 
@@ -454,7 +454,7 @@ struct Hero {
     dash_cd: f32,
     dash_max: f32,
     cast_cd: f32,
-    cast_max: f32,
+    cast_eff: f32,
     combo: u8,
     reach: f32,
     flash: f32,
@@ -479,6 +479,8 @@ struct Snapshot {
     /// Doorway props (at most two), straight from `Game::passages`.
     passages: [Option<Passage>; 2],
     chamber: usize,
+    /// The collectible on the floor now, if any (`Game::pickup`).
+    pickup: Option<Pickup>,
     /// (source, target) indices into `foes`, straight from `Game::wards`.
     wards: Vec<(usize, usize)>,
 }
@@ -728,6 +730,11 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     for f in &snap.foes {
         pen.shadow(f.pos, f.kind.shadow(), 1.0);
     }
+    // The collectible on the floor: a flat silhouette painted under every
+    // actor and cue.
+    if let Some(pk) = snap.pickup {
+        paint_pickup(&mut pen, pk);
+    }
     // Doorway anchors: quiet floor mats under the standing props, plus a
     // visible cleared stamp on a finished hall door. Kept soft so enemy
     // warnings stay dominant.
@@ -957,6 +964,98 @@ fn paint_ground(snap: &Snapshot, b: Bounds<Pixels>, win: &mut Window) {
     }
     if snap.combat || snap.hall || snap.cleared {
         dash_ring(&mut pen, &hero);
+    }
+}
+
+// ------------------------------------------------------------ pickups ---
+
+/// A collectible on the floor: a flat, static silhouette that never moves
+/// and never resembles an aim reticle, a cast lane or a projectile.
+/// - First aid is a teal-rimmed pouch with a pearl plus.
+/// - Cast speed is a brass post envelope with a pearl flap and offset speed
+///   streaks.
+/// Both are drawn about the pickup's ground anchor in design px, so they
+/// scale with the viewport like every other floor mark.
+fn paint_pickup(pen: &mut Pen, pk: Pickup) {
+    let base = (pk.pos.x, pk.pos.y, 0.0);
+    // Ground halo so the mark separates from the busy hall floor.
+    pen.disc(pk.pos.x, pk.pos.y, 0.0, 30.0, col(INK, 0.24));
+    match pk.kind {
+        PickupKind::FirstAid => {
+            // Teal pouch with a pearl cross.
+            let pouch = [
+                ground_pt(base, -17.0, -13.0),
+                ground_pt(base, 17.0, -13.0),
+                ground_pt(base, 17.0, 13.0),
+                ground_pt(base, -17.0, 13.0),
+            ];
+            pen.path(
+                &pouch,
+                true,
+                Some(col(TEAL, 0.95)),
+                Some((1.8, col(TEAL_DEEP, 1.0))),
+            );
+            let panel = [
+                ground_pt(base, -13.0, -9.0),
+                ground_pt(base, 13.0, -9.0),
+                ground_pt(base, 13.0, 9.0),
+                ground_pt(base, -13.0, 9.0),
+            ];
+            pen.path(&panel, true, Some(col(INK, 0.88)), None);
+            let cross_v = [
+                ground_pt(base, -2.5, -8.0),
+                ground_pt(base, 2.5, -8.0),
+                ground_pt(base, 2.5, 8.0),
+                ground_pt(base, -2.5, 8.0),
+            ];
+            pen.path(&cross_v, true, Some(col(PEARL, 1.0)), None);
+            let cross_h = [
+                ground_pt(base, -8.0, -2.5),
+                ground_pt(base, 8.0, -2.5),
+                ground_pt(base, 8.0, 2.5),
+                ground_pt(base, -8.0, 2.5),
+            ];
+            pen.path(&cross_h, true, Some(col(PEARL, 1.0)), None);
+        }
+        PickupKind::CastSpeed => {
+            // Brass envelope with a pearl flap and short streak dashes.
+            let env = [
+                ground_pt(base, -20.0, -12.0),
+                ground_pt(base, 20.0, -12.0),
+                ground_pt(base, 20.0, 12.0),
+                ground_pt(base, -20.0, 12.0),
+            ];
+            pen.path(
+                &env,
+                true,
+                Some(col(BRASS, 0.95)),
+                Some((1.8, col(INK, 0.9))),
+            );
+            let flap = [
+                ground_pt(base, -18.0, -10.0),
+                ground_pt(base, 0.0, 6.0),
+                ground_pt(base, 18.0, -10.0),
+            ];
+            pen.path(&flap, false, None, Some((2.0, col(PEARL, 1.0))));
+            pen.line(
+                ground_pt(base, 23.0, -8.0),
+                ground_pt(base, 31.0, -12.0),
+                2.0,
+                col(PEARL, 0.85),
+            );
+            pen.line(
+                ground_pt(base, 23.0, -2.0),
+                ground_pt(base, 31.0, -6.0),
+                2.0,
+                col(PEARL, 0.7),
+            );
+            pen.line(
+                ground_pt(base, 23.0, 4.0),
+                ground_pt(base, 30.0, 1.0),
+                2.0,
+                col(PEARL, 0.55),
+            );
+        }
     }
 }
 // -------------------------------------------------------------- passages ---
@@ -1218,7 +1317,7 @@ fn reticle(pen: &mut Pen, hero: &Hero, a: Vec2, t: f32) {
     let charge = if ready {
         1.0
     } else {
-        1.0 - (hero.cast_cd / hero.cast_max.max(1e-3)).clamp(0.0, 1.0)
+        1.0 - (hero.cast_cd / hero.cast_eff.max(1e-3)).clamp(0.0, 1.0)
     };
     let alpha = if ready { 0.9 } else { 0.35 };
     let spin = t * 1.2;
@@ -1542,7 +1641,7 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
         dash_cd: world.player.dash_cooldown,
         dash_max: world.player.dash_cooldown_max,
         cast_cd: world.player.cast_cooldown,
-        cast_max: world.player.cast_cooldown_max,
+        cast_eff: world.cast_cooldown_effective(),
         combo: world.player.combo,
         reach: world.mods.reach,
         flash: world.player.flash,
@@ -1589,6 +1688,7 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
     let in_hall = world.floor().is_some();
     let lost = world.phase == Phase::Lost;
     let cleared = world.phase == Phase::Cleared;
+    let pickup = world.pickup();
     let mut passages = [None; 2];
     for (slot, p) in passages.iter_mut().zip(world.passages()) {
         *slot = Some(p);
@@ -1616,6 +1716,7 @@ pub fn render(world: &Game, aim: Option<Vec2>, width: f32, height: f32) -> Div {
         hall: in_hall,
         cleared,
         passages,
+        pickup,
         chamber: world.chamber,
     });
     let front = Arc::clone(&ground);
