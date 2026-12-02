@@ -447,6 +447,52 @@ def services(m,layout):
         beam((-.65,y1+d,3.45),(9.1,y1+d,3.45),.079,m['strut'])
 
 
+def plus_slab(at, a, b, tw, th, lo, hi, material, name):
+    """One-piece plus prism: at(p,q,t) maps in-plane p,q and normal offset t.
+    A single outline keeps the arms from sharing a top face where they cross."""
+    c,d=tw/2,th/2
+    ring=[(c,d),(a,d),(a,-d),(c,-d),(c,-b),(-c,-b),(-c,-d),(-a,-d),(-a,d),(-c,d),(-c,b),(c,b)]
+    bm=bmesh.new()
+    low=[bm.verts.new(at(p,q,lo)) for p,q in ring]
+    top=[bm.verts.new(at(p,q,hi)) for p,q in ring]
+    bm.faces.new(low[::-1]); bm.faces.new(top)
+    for i in range(len(ring)):
+        j=(i+1)%len(ring)
+        bm.faces.new((low[i],low[j],top[j],top[i]))
+    bmesh.ops.recalc_face_normals(bm,faces=bm.faces)
+    return new_obj(bm,name,(0,0,0),(0,0,0),material)
+
+
+def first_aid_alcove(m, layout):
+    # The kit lies on open floor in the counter gap; the parapet hides floor
+    # nearer the wall and the right counter's far end is turned from camera.
+    # So the station speaks through the left counter's lit end and a flush
+    # enamel roundel beside the kit, both outside the runtime halo.
+    kx,ky=layout.pickups['first_aid']
+    end=max((b for b in layout.blocks if b.kind=='counter' and b.x1<=kx and b.y0<=ky<=b.y1+1),
+            key=lambda b:b.x1)
+    ivory=mat('Aid post ivory enamel',(.58,.52,.38),rough=.34,coat=.55)
+    red=mat('Aid post cross enamel',(.40,.055,.025),rough=.30,coat=.6)
+    # Cabinet door enamelled onto the counter end, within the body's inset
+    # between the brass plinth and the patina band.
+    x1,yc=end.x1,(end.y0+end.y1)/2
+    zlo,zhi=.135,end.h-.195; zc=(zlo+zhi)/2
+    door=[box((x1-.024,yc,zc),(.016,.60,zhi-zlo-.046),m['brass_d'],bev=.006,name='Aid cabinet bezel'),
+          box((x1-.0175,yc,zc),(.013,.54,zhi-zlo-.086),ivory,bev=.004,name='Aid cabinet door'),
+          box((x1-.012,yc+.235,zc),(.008,.03,.06),m['brass_d'],bev=.002,name='Aid cabinet latch'),
+          plus_slab(lambda p,q,t:(x1-.03+t,yc+p,zc+q),.11,.08,.055,.055,.018,.0235,red,'Aid cabinet cross')]
+    for obj in door: obj['block']=end.index
+    # Flush roundel on the aisle side of the kit, inside the brass floor rules.
+    # Its glyph is screen-upright, stretched along v against floor foreshortening.
+    cx,cy=kx-.80,ky-.52
+    cyl((cx,cy,.005),.322,.014,ivory,seg=64,name='Aid roundel enamel')
+    torus((cx,cy,.013),.33,.012,m['brass_d'],maj=64,mnr=6)
+    g=Bay(cx,cy,math.pi/4)
+    plus_slab(lambda p,q,t:(*g.p(p,q,t)[:2],t),.16,.29,.105,.19,.010,.0155,red,'Aid roundel cross')
+    # A low warm fill keeps the enamel legible; no visible emitter.
+    light('POINT',(cx+.35,cy+.15,1.45),16,(1,.74,.46),.6)
+
+
 def build(M, layout, rnd):
     m = dict(M)
     for key,color,metal,rough in (
@@ -472,6 +518,7 @@ def build(M, layout, rnd):
         for obj in OBJS[first:]: obj['block']=b.index
     for kind,(x0,y0,x1,y1) in layout.doors.items():
         threshold(m,Bay((x0+x1)/2,layout.bounds[3]),x1-x0+.20,kind)
+    first_aid_alcove(m,layout)
     # The entrance width is the actual cut between the two left-wall segments.
     x0,_,_,_=layout.bounds; ey=layout.entrance[1]
     left=[b for b in layout.blocks if b.kind=='wall' and b.x1<=x0]
