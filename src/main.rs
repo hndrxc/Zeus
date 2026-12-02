@@ -13,10 +13,10 @@ mod settings;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, size, App, Application, Bounds, Context, Div,
-    FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, Stateful, Styled, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size, App,
+    Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    Stateful, Styled, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 use engine::{
@@ -90,6 +90,50 @@ struct Latch {
     interact: bool,
 }
 
+// -------------------------------------------------------------- mail clock ---
+// The Sorting Floor's travelling sack runs on its own clock so it keeps moving
+// during the endorsement choice, when the simulation is inert. The shell only
+// counts seconds: the scene decides visibility and the loop wrap.
+fn sorting_mail_eligible(g: &Game) -> bool {
+    g.chamber == 1
+        && !g.in_detour()
+        && g.lesson.is_none()
+        && matches!(g.phase, Phase::Combat | Phase::Cleared | Phase::Choice)
+}
+
+struct MailClock {
+    elapsed: f32,
+}
+
+impl MailClock {
+    fn new() -> Self {
+        MailClock { elapsed: 0.0 }
+    }
+
+    /// One 1/60 s shell tick alongside the simulation. Leaving the required
+    /// Sorting room (another phase, chamber, detour or the drill) resets the
+    /// journey so a re-entry never resumes a stale position. While the game is
+    /// paused or unfocused the clock freezes in place: this never touches the
+    /// simulation, it only gates the presentation clock.
+    fn step(&mut self, g: &Game, paused: bool, focused: bool) {
+        if !sorting_mail_eligible(g) {
+            self.elapsed = 0.0;
+            return;
+        }
+        if paused || !focused {
+            return;
+        }
+        self.elapsed += STEP;
+        if self.elapsed >= scene::MAIL_PERIOD {
+            self.elapsed -= scene::MAIL_PERIOD;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.elapsed = 0.0;
+    }
+}
+
 struct Shell {
     game: Game,
     focus: FocusHandle,
@@ -108,6 +152,10 @@ struct Shell {
     settings: Settings,
     settings_open: bool,
     settings_error: Option<String>,
+    /// The Sorting Floor mail journey clock (see `MailClock`).
+    mail: MailClock,
+    /// Whether the window is active and the game's focus handle owns focus.
+    focused: bool,
     _loop: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -127,13 +175,20 @@ impl Shell {
         let mut subs = Vec::new();
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.focused = false;
                 this.lose_focus();
                 cx.notify();
             } else {
+                this.focused = this.focus.is_focused(window);
                 this.acc = 0.0;
             }
         }));
+        subs.push(cx.on_focus_in(&focus, window, |this, window, cx| {
+            this.focused = window.is_window_active();
+            cx.notify();
+        }));
         subs.push(cx.on_focus_out(&focus, window, |this, _ev, _window, cx| {
+            this.focused = false;
             this.lose_focus();
             cx.notify();
         }));
@@ -174,6 +229,8 @@ impl Shell {
             settings,
             settings_open: false,
             settings_error: None,
+            mail: MailClock::new(),
+            focused: window.is_window_active(),
             _loop: task,
             _subs: subs,
         }
@@ -201,6 +258,7 @@ impl Shell {
         self.drilled = true;
         self.acc = 0.0;
         self.latch = Latch::default();
+        self.mail.reset();
     }
 
     fn restart(&mut self, drill: bool) {
@@ -219,6 +277,7 @@ impl Shell {
         self.paused = false;
         self.acc = 0.0;
         self.latch = Latch::default();
+        self.mail.reset();
     }
 
     fn skip_drill(&mut self) {
@@ -349,6 +408,9 @@ impl Shell {
             }
             let input = self.build_input();
             self.game.step(input);
+            // The mail clock rides the same fixed step, so it only ever
+            // repaints on the ticks the simulation already drives.
+            self.mail.step(&self.game, self.paused, self.focused);
             self.latch = Latch::default();
             self.acc -= STEP;
             steps += 1;
@@ -859,7 +921,17 @@ impl Render for Shell {
             .text_color(rgb(PEARL))
             .overflow_hidden()
             .cursor_crosshair()
-            .child(scene::render(&self.game, aim, m.bw, m.bh))
+            .child(scene::render(
+                &self.game,
+                aim,
+                m.bw,
+                m.bh,
+                if sorting_mail_eligible(&self.game) {
+                    Some(self.mail.elapsed)
+                } else {
+                    None
+                },
+            ))
             .child(self.hud_top_left())
             .children(self.hud_boss())
             .child(self.hud_top_right())
@@ -1838,8 +1910,12 @@ impl Shell {
                     ),
             ),
             Phase::Choice => {
+                let sorting = self.game.chamber == 1;
                 let card_w = ((m.bw - 120.0) / 3.0).clamp(180.0, 260.0);
-                let mut cards = div().flex().flex_row().gap(px(16.0));
+                let mut cards = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(if sorting { 12.0 } else { 16.0 }));
                 for i in 0..3 {
                     let b = self.game.choices[i];
                     cards = cards.child(
@@ -1847,9 +1923,9 @@ impl Shell {
                             .id(("boon", i))
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(if sorting { 6.0 } else { 10.0 }))
                             .w(px(card_w))
-                            .p(px(16.0))
+                            .p(px(if sorting { 12.0 } else { 16.0 }))
                             .rounded(px(4.0))
                             .bg(rgba(0x071a1ef0))
                             .border_1()
@@ -1873,14 +1949,44 @@ impl Shell {
                                     ))
                                     .child(keycap(format!("{}", i + 1))),
                             )
-                            .child(rule(TEAL_HI))
-                            .child(serif(b.title(), 19.0, PEARL).font_weight(FontWeight::BOLD))
-                            .child(rule(TEAL_HI))
+                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
+                            .child(
+                                serif(b.title(), if sorting { 17.0 } else { 19.0 }, PEARL)
+                                    .font_weight(FontWeight::BOLD),
+                            )
+                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
                             .child(preview_block(self.game.boon_preview(b))),
                     );
                 }
-                Some(
+                let panel = if sorting {
+                    // Keep the whole parcel route above the cards and their scrim.
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(240.0))
+                                .bg(linear_gradient(
+                                    0.0,
+                                    linear_color_stop(rgba(0x040b0de8), 0.0),
+                                    linear_color_stop(rgba(0x040b0d00), 1.0),
+                                )),
+                        )
+                } else {
                     veil(div())
+                };
+                Some(
+                    panel
                         .child(
                             mono(
                                 format!(
@@ -1894,11 +2000,21 @@ impl Shell {
                             .font_weight(FontWeight::BOLD),
                         )
                         .child(
-                            serif("Select an Endorsement", 32.0, PEARL)
-                                .font_weight(FontWeight::BOLD)
-                                .line_height(px(36.0)),
+                            serif(
+                                "Select an Endorsement",
+                                if sorting { 26.0 } else { 32.0 },
+                                PEARL,
+                            )
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(if sorting {
+                                30.0
+                            } else {
+                                36.0
+                            })),
                         )
-                        .child(mono("PICK ONE STAMP FOR THE SATCHEL", 10.0, PEARL_DIM))
+                        .when(!sorting, |panel| {
+                            panel.child(mono("PICK ONE STAMP FOR THE SATCHEL", 10.0, PEARL_DIM))
+                        })
                         .child(cards)
                         .child(mono(
                             "PRESS 1 \u{00b7} 2 \u{00b7} 3 OR CLICK A CARD",
@@ -2113,4 +2229,222 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod mail_lifecycle_tests {
+    use super::*;
+    use crate::engine::PassageKind;
+
+    fn idle() -> Input {
+        Input::default()
+    }
+
+    /// A fresh `interact` edge, as from the E key.
+    fn interact_edge() -> Input {
+        Input {
+            interact: true,
+            ..idle()
+        }
+    }
+
+    fn walk_route(g: &mut Game, name: &str) {
+        let points = g.floor().expect("in a hall").route(name).expect("route");
+        g.walk_through(points);
+    }
+
+    /// Start a run, walk the main route and press E at the stop door: the
+    /// real transition from the hall into the Sorting chamber.
+    fn into_delivery_combat(g: &mut Game) {
+        g.start();
+        walk_route(g, "main");
+        assert_eq!(g.phase, Phase::Explore);
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert!(!g.in_detour());
+    }
+
+    /// Kill everything already on the floor until the chamber resolves, the
+    /// same way play resolves waves.
+    fn clear_combat(g: &mut Game) {
+        for _ in 0..20_000 {
+            if g.phase != Phase::Combat {
+                break;
+            }
+            g.player.hp = g.player.max_hp;
+            for e in g.enemies.iter_mut() {
+                e.hp = 0.0;
+            }
+            g.step(idle());
+        }
+        assert_eq!(g.phase, Phase::Cleared);
+    }
+
+    /// Steer to `kind`'s arena passage and press E there.
+    fn at_passage_and_interact(g: &mut Game, kind: PassageKind) {
+        for _ in 0..360 {
+            let p = g.passages().find(|p| p.kind == kind).expect("passage");
+            if p.nearby {
+                break;
+            }
+            g.step(Input {
+                movement: (p.position - g.player.pos).norm(),
+                ..idle()
+            });
+        }
+        g.step(interact_edge());
+    }
+
+    #[test]
+    fn mail_clock_waits_out_the_opening_drill() {
+        let mut g = Game::new(7);
+        g.start_drill();
+        walk_route(&mut g, "main");
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert!(g.lesson.is_some());
+
+        let mut mail = MailClock::new();
+        for _ in 0..120 {
+            mail.step(&g, false, true);
+        }
+        assert_eq!(mail.elapsed, 0.0);
+
+        g.skip_drill();
+        assert!(g.lesson.is_none());
+        for _ in 0..60 {
+            mail.step(&g, false, true);
+        }
+        assert!((mail.elapsed - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mail_clock_freezes_on_pause_or_focus_loss_and_resumes() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        let mid = mail.elapsed;
+        assert!(mid > 0.0);
+
+        for _ in 0..30 {
+            mail.step(&g, true, true);
+        }
+        assert_eq!(mail.elapsed, mid);
+
+        for _ in 0..30 {
+            mail.step(&g, false, false);
+        }
+        assert_eq!(mail.elapsed, mid);
+
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!((mail.elapsed - (mid + 0.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mail_clock_keeps_running_through_the_endorsement_choice() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+        clear_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..10 {
+            mail.step(&g, false, true);
+        }
+        let cleared_elapsed = mail.elapsed;
+        assert!(cleared_elapsed > 0.0);
+
+        at_passage_and_interact(&mut g, PassageKind::Onward);
+        assert_eq!(g.phase, Phase::Choice);
+        mail.step(&g, false, true);
+        assert!((mail.elapsed - cleared_elapsed - STEP).abs() < 1e-4);
+
+        // Unfocused at the prompt freezes; refocus resumes without reset.
+        mail.step(&g, false, false);
+        assert_eq!(mail.elapsed, cleared_elapsed + STEP);
+        mail.step(&g, false, true);
+        assert!((mail.elapsed - cleared_elapsed - 2.0 * STEP).abs() < 1e-4);
+
+        // Choosing moves on to the next chamber's hall: the journey resets.
+        g.choose(0);
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+    }
+
+    #[test]
+    fn mail_clock_resets_when_leaving_the_sorting_room() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+        clear_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!(mail.elapsed > 0.0);
+
+        at_passage_and_interact(&mut g, PassageKind::Return);
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+    }
+
+    #[test]
+    fn mail_clock_resets_on_retry() {
+        let mut g = Game::new(7);
+        into_delivery_combat(&mut g);
+
+        let mut mail = MailClock::new();
+        for _ in 0..30 {
+            mail.step(&g, false, true);
+        }
+        assert!(mail.elapsed > 0.0);
+
+        // A stationary courier eventually loses to the seeded waves; P is
+        // only available on the results screen.
+        for _ in 0..5_000 {
+            g.step(idle());
+            if g.phase == Phase::Lost {
+                break;
+            }
+        }
+        assert_eq!(g.phase, Phase::Lost);
+
+        g.retry();
+        assert_eq!(g.phase, Phase::Explore);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, 0.0);
+        walk_route(&mut g, "main");
+        g.step(interact_edge());
+        assert_eq!(g.phase, Phase::Combat);
+        assert_eq!(g.seed(), 7);
+        mail.step(&g, false, true);
+        assert_eq!(mail.elapsed, STEP);
+    }
+
+    #[test]
+    fn mail_clock_skips_the_sorting_annex() {
+        let mut g = Game::new(5);
+        g.start();
+        let floor = g.floor().unwrap();
+        let main = floor.route("main").unwrap();
+        let junction = floor.route("side").unwrap()[0];
+        let junction_index = main.iter().position(|&p| p == junction).unwrap();
+        g.walk_through(&main[..=junction_index]);
+        walk_route(&mut g, "side");
+        g.step(interact_edge());
+        assert!(g.in_detour());
+
+        let mut mail = MailClock::new();
+        for _ in 0..120 {
+            mail.step(&g, false, true);
+        }
+        assert_eq!(mail.elapsed, 0.0);
+    }
 }
