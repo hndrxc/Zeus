@@ -216,7 +216,7 @@ def render(f):
         d.line([(vx, vy - 8), (vx, vy + 8)], fill=col, width=2)
 
     # Doors.
-    for kind, color, text in (("stop", WAX, "STOP \u2192 chamber"), ("side", VIOLET, "SIDE (encounter in #23)")):
+    for kind, color, text in (("stop", WAX, "DELIVERY STOP"), ("side", VIOLET, "OPTIONAL ENCOUNTER")):
         if kind not in f["doors"]:
             continue
         a, b, c, e = f["doors"][kind]
