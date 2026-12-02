@@ -17,7 +17,7 @@ def style(M, chamber):
     """Material roles only; the cap, folded corner and sill share one section."""
     iron = _cast_iron()
     finishes = dict(cap=iron, reveal=mat("wall packing", (.014, .023, .025), rough=.82),
-                    sill=iron, rib=iron, corner=iron, saddle=M["gunmetal"], fastener=iron)
+                    sill=iron, rib=iron, corner=iron, saddle=M["gunmetal"])
     if chamber == "sorting":
         finishes["plate"] = mat("dock scoured enamel", (.047, .122, .124), metal=.24, rough=.64)
     elif chamber == "vault":
@@ -62,13 +62,12 @@ def _service_leaf(face_box, face, t):
 
 
 def dress(M, chamber, face_box, t_values):
-    """Add service fittings to full panel bays, never the short end returns."""
+    """Add service fittings to the full panel bays on the cutaway east and south faces."""
     for t in t_values:
-        if abs(t) >= 3.5:
-            continue
         if chamber == "sorting":
-            # Two adjoining bumpers at the chained berth, one below the sack
-            # station across the nose. Leave the remaining enamel exposed.
+            # Rubbing shoes in the two bays on the minus side of centre, with
+            # the outermost of those bays also taking one on the east face.
+            # Leave the remaining enamel exposed.
             if t < 0:
                 _impact_shoe(face_box, "south", t)
             if t < -1.75:
