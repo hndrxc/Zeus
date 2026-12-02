@@ -833,7 +833,20 @@ def arena_under(M, wall):
         beam((x, -WALL_H + .11, -.78), (x + 0.2, -4.4, -3.5), 0.03, M["black"])
 
 
-def arena_backdrop(M, rnd):
+# Vertical sections through each scenery group, in design pixels (S, top, bottom).
+# Follow the sloping route to the crop rather than clearing the whole side window.
+_BUBBLE_EXCLUSIONS = {
+    "sorting": ((-4, 365, 439), (286, 433, 539)),
+    "vault":   ((608, 474, 564), (904, 354, 422)),
+    "office":  ((-4, 349, 441), (171, 426, 509)),
+}
+
+
+def _design_xy(x, y, z, ox, oy):
+    return ox + 44 * (x + y), oy + 24.2 * (x - y) - 52 * z
+
+
+def arena_backdrop(M, rnd, chamber):
     """Shared water backdrop, bubbles and key lighting."""
 
     # water backdrop: a distant dark plane with gradient, bubbles and ghost pylons
@@ -861,9 +874,16 @@ def arena_backdrop(M, rnd):
     outn = nt.nodes.new("ShaderNodeOutputMaterial")
     nt.links.new(em.outputs[0], outn.inputs[0])
     pl.data.materials.append(wm)
+    (s0, top0, bottom0), (s1, top1, bottom1) = _BUBBLE_EXCLUSIONS[chamber]
     for _ in range(110):
         x, y, z = rnd.uniform(-10, 10), rnd.uniform(-10, 10), rnd.uniform(-9, -1.5)
         s = rnd.uniform(0.015, 0.045)
+        # Consume even the culled bubbles' radius draws: all other marks stay put.
+        u, v = _design_xy(x, y, z, 450, 308)
+        if s0 <= u <= s1:
+            t = (u - s0) / (s1 - s0)
+            if top0 + t * (top1 - top0) <= v <= bottom0 + t * (bottom1 - bottom0):
+                continue
         sph((x, y, z), s, M["dim_b"], seg=8)
 
     # key lights
@@ -1175,10 +1195,7 @@ def floor_registration(layout):
 
     Covers the entrance, both door rectangles and block corners at z=0 and z=h.
     Returns the max error in design px; raises at the 0.5 px contract limit."""
-    from bpy_extras.object_utils import world_to_camera_view
     W, H, OX, OY = layout.image
-    sc = bpy.context.scene
-    bpy.context.view_layer.update()
     points = [tuple(layout.entrance[:2]) + (0.0,)]
     for x0, y0, x1, y1 in layout.doors.values():
         points += [(x0, y0, 0.0), (x1, y0, 0.0), (x0, y1, 0.0), (x1, y1, 0.0)]
@@ -1191,15 +1208,22 @@ def floor_registration(layout):
     for b in picked:
         for z in (0.0, b.h):
             points += [(b.x0, b.y0, z), (b.x1, b.y1, z)]
+    return _check_registration(layout.id, points, W, H, OX, OY)
+
+
+def _check_registration(label, points, W, H, OX, OY):
+    from bpy_extras.object_utils import world_to_camera_view
+    sc = bpy.context.scene
+    bpy.context.view_layer.update()
     worst = 0.0
     for x, y, z in points:
         v = world_to_camera_view(sc, sc.camera, Vector((x, y, z)))
         ax, ay = v.x * W, (1 - v.y) * H
-        ex, ey = OX + 44 * (x + y), OY + 24.2 * (x - y) - 52 * z
+        ex, ey = _design_xy(x, y, z, OX, OY)
         worst = max(worst, math.hypot(ax - ex, ay - ey))
-    print(f"registration {layout.id}: {len(points)} points, max error {worst:.4f} design px")
+    print(f"registration {label}: {len(points)} points, max error {worst:.4f} design px")
     if worst >= 0.5:
-        raise ValueError(f"{layout.id}: registration error {worst:.4f} design px >= 0.5")
+        raise ValueError(f"{label}: registration error {worst:.4f} design px >= 0.5")
     return worst
 
 
@@ -1389,24 +1413,37 @@ def arena_scene(engine):
     return M
 
 
+def _arena_registration(chamber):
+    # Fixed reference geometry: walk bounds, both ends of the near top chamfer,
+    # underside of the nose and a standing height above the origin.
+    points = ((0, 0, 0), (-4.05, -4.05, 0), (-4.05, 4.05, 0),
+              (4.05, 4.05, 0), (4.05, -4.05, 0),
+              (3.95, -4.20, -.03), (4.20, -3.95, -.03),
+              (4.09, -3.95 + (S2 - 1) * .11, -.93), (0, 0, 1))
+    return _check_registration(f"arena/{chamber}", points, 900, 600, 450, 308)
+
+
 def bake_arena(engine):
     import runpy
     tools = os.path.join(ROOT, "tools")
     wall_style = runpy.run_path(os.path.join(tools, "arena_wall_style.py"), init_globals=globals())
     chambers = (
-        ("sorting", "arena.png", arena_sorting),
-        ("vault", "arena_vault.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_vault.py"), init_globals=globals())["build"](M)),
-        ("office", "arena_office.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_office.py"), init_globals=globals())["build"](M)),
+        ("sorting", "arena.png", arena_sorting, 3001),
+        ("vault", "arena_vault.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_vault.py"), init_globals=globals())["build"](M), 3002),
+        ("office", "arena_office.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_office.py"), init_globals=globals())["build"](M), 3003),
     )
-    for chamber, out, landmarks in chambers:
+    for chamber, out, landmarks, seabed_seed in chambers:
         M = arena_scene(engine)
+        _arena_registration(chamber)
         rnd = random.Random(7)
         wall = wall_style["style"](M, chamber)
         arena_base(M, rnd, wall)
         wall_style["dress"](M, chamber, _face_box, WALL_BAYS)
         landmarks(M, rnd)
         arena_under(M, wall)
-        arena_backdrop(M, rnd)
+        seabed = os.path.join(tools, f"seabed_{chamber}.py")
+        runpy.run_path(seabed, init_globals=globals())["build"](M, random.Random(seabed_seed))
+        arena_backdrop(M, rnd, chamber)
         render(os.path.join(OUT, out))
 
 
