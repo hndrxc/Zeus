@@ -24,7 +24,8 @@ def banker_lamp(M, x, y, z):
     for i in range(12):
         bm.faces.new((left[i], left[i + 1], right[i + 1], right[i])).smooth = True
     bm.faces.new((left[-1], left[0], right[0], right[-1]))
-    new_obj(bm, "banker_hood", (x, y - 0.07, z + 0.50), (0, 0, 0), M["glass"])
+    hood = new_obj(bm, "banker_hood", (x, y - 0.07, z + 0.50), (0, 0, 0), M["glass"])
+    hood.visible_glossy = False
     # The lit diffuser and the point light stay visible to the camera but not to
     # glossy rays: their mirror images in the clear-coated floor would read as a
     # hostile bolt in the boss chamber.
@@ -106,6 +107,110 @@ def visitors_chair(M):
         box((x + 0.02, ay, 0.81), (1.07, 0.25, 0.22), M["leather"], bev=0.097, name="rolled_arm")
 
 
+def _tide_casting():
+    """One world-space waterline across the shoes, not a stripe on each part."""
+    m = mat("of_tidal_iron", (0.030, 0.059, 0.061), metal=0.32, rough=0.66)
+    nt = m.node_tree
+    position = nt.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+    xyz = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(position, xyz.inputs[0])
+    erosion = nt.nodes.new("ShaderNodeTexNoise")
+    nt.links.new(position, erosion.inputs["Vector"])
+    erosion.inputs["Scale"].default_value = 3.8
+    erosion.inputs["Detail"].default_value = 1.5
+    datum = nt.nodes.new("ShaderNodeMath")
+    datum.operation = "MULTIPLY_ADD"
+    nt.links.new(erosion.outputs["Fac"], datum.inputs[0])
+    datum.inputs[1].default_value = 0.32
+    datum.inputs[2].default_value = 1.0
+    level = nt.nodes.new("ShaderNodeMath")
+    level.operation = "ADD"
+    nt.links.new(datum.outputs[0], level.inputs[0])
+    nt.links.new(xyz.outputs["Z"], level.inputs[1])
+    patina = nt.nodes.new("ShaderNodeValToRGB")
+    ramp = patina.color_ramp
+    ramp.elements[0].color = (0.016, 0.034, 0.036, 1)
+    ramp.elements[1].color = (0.026, 0.054, 0.057, 1)
+    for height, rgb in ((0.26, (0.055, 0.047, 0.033)), (0.32, (0.10, 0.090, 0.065)),
+                        (0.39, (0.080, 0.108, 0.101)), (0.42, (0.026, 0.054, 0.057))):
+        ramp.elements.new(height).color = (*rgb, 1)
+    nt.links.new(level.outputs[0], patina.inputs[0])
+    nt.links.new(patina.outputs[0], nt.nodes.get("Principled BSDF").inputs["Base Color"])
+    return m
+
+
+def _casting(x, y, z, width, profile, material, name):
+    """Extrude a CCW side elevation (depth, height) across the machine."""
+    bm = bmesh.new()
+    ends = [[bm.verts.new((side * width / 2, depth, height)) for depth, height in profile]
+            for side in (-1, 1)]
+    left, right = ends
+    bm.faces.new(tuple(reversed(left)))
+    bm.faces.new(right)
+    for i in range(len(profile)):
+        bm.faces.new((left[i - 1], left[i], right[i], right[i - 1]))
+    return new_obj(bm, name, (x, y, z), (0, 0, 0), material)
+
+
+def _transfer_lock(M, x, y, z):
+    # A projecting sill, deep throat and shutter behind two cast cheeks. The
+    # uninterrupted black slit under the shutter is the size cue, not a light.
+    box((x, y, z - 0.12), (1.94, 1.37, 0.24), M["iron"], bev=0.04, name="lock_bed")
+    box((x, y + 0.17, z - 0.78), (1.39, 0.84, 1.18), M["tide"], bev=0.055, name="lock_shoe")
+    cheek = ((-0.54, 0.00), (0.60, 0.00), (0.60, 1.20), (0.10, 1.20),
+             (-0.33, 1.04), (-0.33, 0.68), (-0.54, 0.48))
+    for side in (-1, 1):
+        _casting(x + side * 0.81, y, z, 0.19, cheek, M["enamel"], "lock_cheek")
+    _casting(x, y, z, 1.44, ((-0.30, 0.90), (0.58, 0.90), (0.58, 1.18),
+                             (0.11, 1.18), (-0.30, 1.025)), M["enamel"], "lock_hood")
+    box((x, y + 0.47, z + 0.46), (1.45, 0.17, 0.93), M["iron"], name="mail_throat")
+    box((x, y + 0.16, z + 0.88), (1.40, 0.10, 0.37), M["bronze"],
+        bev=0.025, name="shutter_blade")
+    _casting(x, y, z, 1.65, ((-0.63, 0.39), (0.32, 0.51), (0.32, 0.58),
+                             (-0.63, 0.47)), M["bronze"], "receiving_sill")
+    box((x, y - 0.03, z + 0.22), (1.43, 0.84, 0.45), M["enamel"],
+        bev=0.032, name="lock_chest")
+    cyl((x + 0.91, y + 0.06, z + 0.83), 0.154, 0.068, M["iron"],
+        rot=(0, math.pi / 2, 0), seg=12, smooth=False, name="shutter_trunnion")
+
+
+def _dispatch_works(M):
+    # Low service castings, not an extension of the walkable tile. A covered
+    # trunk turns behind the visitor's seat and runs under the counter to the
+    # outgoing lock. Leave the elbow open to the water under the trunk.
+    box((0.32, 5.06, -0.12), (5.63, 1.64, 0.24), M["enamel"],
+        bev=0.048, name="counter_sill")
+    box((-4.98, -0.70, -0.12), (1.48, 1.89, 0.24), M["enamel"],
+        bev=0.045, name="visitor_landing")
+    box((-5.66, 1.91, -0.44), (0.52, 7.72, 0.58), M["enamel"],
+        bev=0.055, name="dispatch_trunk_return")
+    box((-0.075, 5.76, -0.44), (11.69, 0.56, 0.60), M["enamel"],
+        bev=0.055, name="dispatch_trunk")
+    for y in (-1.74, 1.08, 3.89):
+        box((-5.66, y, -0.44), (0.60, 0.15, 0.65), M["bronze"],
+            bev=0.028, name="return_socket")
+    for x in (-3.54, -0.76, 2.02, 4.80):
+        box((x, 5.76, -0.44), (0.15, 0.64, 0.67), M["bronze"],
+            bev=0.028, name="main_socket")
+    # Maintain the veneer above the service level. The wall of each shoe
+    # below it retains the same ragged salt and oxide deposit.
+    _casting(-5.66, 5.76, -0.48, 0.80, ((-0.26, -1.26), (0.33, -1.26),
+                                         (0.42, -0.30), (0.42, 0), (-0.46, 0),
+                                         (-0.46, -0.22), (-0.26, -0.44)),
+             M["tide"], "elbow_thrust_block")
+    for x, y in ((-5.25, -0.70), (-1.64, 5.10), (2.28, 5.10)):
+        _casting(x, y, -0.21, 0.87, ((-0.32, -1.17), (0.36, -1.17), (0.47, -0.29),
+                                     (0.64, -0.13), (0.64, 0), (-0.56, 0),
+                                     (-0.56, -0.15), (-0.32, -0.40)), M["tide"], "sill_bracket")
+    _transfer_lock(M, 4.12, 5.16, 0.0)
+
+    # Only the inboard cheek and part of the mouth enter from the near right
+    # cut. The bed overlaps its own feed duct, not a corner of the combat slab.
+    _transfer_lock(M, 8.42, 1.60, -0.20)
+    box((8.83, 2.13, -0.66), (2.45, 0.53, 0.60), M["enamel"],
+        bev=0.052, name="near_feed")
+
+
 def build(M):
     floor_seal(M, "Postmaster", "OFFICE OF FINAL DISPATCH", "REGISTER  ·  III")
     office = dict(M,
@@ -113,6 +218,11 @@ def build(M):
                   veneer=mat("of_veneer", (0.24, 0.108, 0.048), rough=0.39, coat=0.48),
                   lacquer=mat("of_lacquer", (0.21, 0.045, 0.031), rough=0.33, coat=0.68),
                   leather=mat("of_leather", (0.036, 0.073, 0.053), rough=0.53, coat=0.18),
+                  enamel=mat("of_service_enamel", (0.026, 0.066, 0.069), metal=0.28, rough=0.56),
+                  iron=mat("of_cast_iron", (0.022, 0.029, 0.030), metal=0.47, rough=0.60),
+                  bronze=mat("of_service_bronze", (0.151, 0.110, 0.066), metal=0.63, rough=0.57),
+                  tide=_tide_casting(),
                   lamp=mat("of_opal", (0.79, 0.62, 0.36), rough=0.35, emit=(1.0, 0.72, 0.34), strength=1.4))
+    _dispatch_works(office)
     desk(office)
     visitors_chair(office)
