@@ -4,6 +4,8 @@ Usage (from repo root):
   "C:/Program Files/Blender Foundation/Blender 5.2/blender.exe" -b -P tools/bake_assets.py -- [--only arena courier ...] [--engine EEVEE|CYCLES] [--graybox]
 
 --graybox bakes the halls from their layouts' plain boxes.
+--only sorting_mail uses the registered Sorting Floor plate to rebuild the five
+mail views and foreground. --only arena refreshes the plates and mail together.
 
 The arena is framed in a 900x600 layout with ground origin (450,308).
 Sprites use a 256x256 layout with foot anchor (128,176). SS controls output
@@ -886,7 +888,10 @@ def arena_backdrop(M, rnd, chamber):
                 continue
         sph((x, y, z), s, M["dim_b"], seg=8)
 
-    # key lights
+    arena_daylight()
+
+
+def arena_daylight():
     light("SUN", (-0.7, -1.0, 1.6), 3.2, (1.0, 0.92, 0.8))
     light("SUN", (1.0, 0.6, 0.9), 1.2, (0.35, 0.85, 1.0))
     world_color((0.03, 0.07, 0.08), 1.0)
@@ -1423,7 +1428,7 @@ def _arena_registration(chamber):
     return _check_registration(f"arena/{chamber}", points, 900, 600, 450, 308)
 
 
-def bake_arena(engine):
+def bake_arena(engine, mail_only=False):
     import runpy
     tools = os.path.join(ROOT, "tools")
     wall_style = runpy.run_path(os.path.join(tools, "arena_wall_style.py"), init_globals=globals())
@@ -1433,6 +1438,8 @@ def bake_arena(engine):
         ("office", "arena_office.png", lambda M, rnd: runpy.run_path(os.path.join(tools, "arena_office.py"), init_globals=globals())["build"](M), 3003),
     )
     for chamber, out, landmarks, seabed_seed in chambers:
+        if mail_only and chamber != "sorting":
+            continue
         M = arena_scene(engine)
         _arena_registration(chamber)
         rnd = random.Random(7)
@@ -1444,7 +1451,12 @@ def bake_arena(engine):
         seabed = os.path.join(tools, f"seabed_{chamber}.py")
         runpy.run_path(seabed, init_globals=globals())["build"](M, random.Random(seabed_seed))
         arena_backdrop(M, rnd, chamber)
-        render(os.path.join(OUT, out))
+        plate = Path(OUT) / out
+        if not mail_only or not plate.is_file():
+            render(str(plate))
+        if chamber == "sorting":
+            mail = runpy.run_path(os.path.join(tools, "sorting_mail.py"), init_globals=globals())
+            mail["bake"](engine, plate)
 
 
 def bake_enemy(name, builder, engine):
@@ -1469,8 +1481,9 @@ def main():
             only.append(argv[i])
             i += 1
     os.makedirs(OUT, exist_ok=True)
+    if not only or "arena" in only or "sorting_mail" in only:
+        bake_arena(engine, mail_only=bool(only) and "arena" not in only)
     jobs = {
-        "arena": lambda: bake_arena(engine),
         "courier": lambda: bake_courier(engine),
         "bailiff": lambda: bake_enemy("bailiff", build_bailiff, engine),
         "sorting_hall": lambda: bake_floor("sorting_hall", engine, graybox),
