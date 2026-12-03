@@ -93,6 +93,17 @@ pub fn chamber_name(chamber: usize) -> &'static str {
     }
 }
 
+/// The entrance a courier steps into for `chamber` (1-based): the hall
+/// before the first two chambers, and the Office itself. The one source
+/// for the Sorting Hall and Vault Stacks names on signs and door prompts.
+pub fn entry_name(chamber: usize) -> &'static str {
+    match chamber {
+        1 => "Sorting Hall",
+        2 => "Vault Stacks",
+        _ => "Postmaster's Office",
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
     pub x: f32,
@@ -191,6 +202,13 @@ pub enum Phase {
     Choice,
     Won,
     Lost,
+}
+impl Phase {
+    /// True while the world runs live: hall travel, combat, or a cleared
+    /// room with its doors open. Choice, results, and paused menus freeze it.
+    pub fn is_live(self) -> bool {
+        matches!(self, Phase::Explore | Phase::Combat | Phase::Cleared)
+    }
 }
 
 /// A stop in a hall the courier can travel to: the required room's door, the
@@ -725,6 +743,8 @@ pub struct Game {
     pub effects: Vec<Effect>,
     /// Camera point in world space: the hall focus while exploring, the origin in chambers.
     pub camera: Vec2,
+    /// Cumulative seconds of live simulation across halls, drill, combat,
+    /// and cleared rooms. Paused menus, Choice, and results do not tick it.
     pub time: f32,
     pub kills: u32,
     /// Boons taken this run.
@@ -942,13 +962,14 @@ impl Game {
     }
 
     /// End the drill now; the run then plays out exactly as from `start`.
+    /// Practice time already elapsed stays on the clock: `Game::time` is
+    /// cumulative live play, and skipping only resets the practice state.
     pub fn skip_drill(&mut self) {
         if self.lesson.is_some() && self.phase == Phase::Combat && !self.in_detour() {
             let hp = self.player.hp;
             self.lesson = None;
             self.player = Player::new();
             self.player.hp = hp;
-            self.time = 0.0;
             self.prev_dash = false;
             self.dash_stamp = 0;
             self.enter_encounter(Encounter::Delivery);
@@ -1194,10 +1215,10 @@ impl Game {
         if !interact_edge {
             return;
         }
-        if self.in_return_threshold() {
-            self.return_to_hall();
-        } else if self.encounter == Some(Encounter::Delivery) && self.in_onward_threshold() {
-            self.phase = Phase::Choice;
+        match self.nearby_passage().map(|p| p.kind) {
+            Some(PassageKind::Return) => self.return_to_hall(),
+            Some(PassageKind::Onward) => self.phase = Phase::Choice,
+            _ => {}
         }
     }
 
@@ -1224,6 +1245,28 @@ impl Game {
         } else {
             "Vault Reserve"
         }
+    }
+    /// The name of the courier's current stop: the hall being walked, the
+    /// optional room behind its side door, or the chamber itself.
+    pub fn location_name(&self) -> &'static str {
+        if self.floor().is_some() {
+            entry_name(self.chamber)
+        } else if self.in_detour() {
+            self.detour_name()
+        } else {
+            chamber_name(self.chamber)
+        }
+    }
+
+    /// Whether the required room behind this hall's stop door has been cleared.
+    pub fn delivery_cleared(&self) -> bool {
+        self.delivery_cleared
+    }
+
+    /// The passage the courier stands in, if any: the same selection the
+    /// interact key acts on and the door prompt shows.
+    pub fn nearby_passage(&self) -> Option<Passage> {
+        self.passages().find(|p| p.nearby)
     }
 
     /// The physical passages in the current hall or encounter.
@@ -1265,11 +1308,7 @@ impl Game {
                 Some(Passage {
                     kind: Return,
                     position: Vec2::new(0.0, -edge),
-                    destination: if self.chamber == 1 {
-                        "Sorting Hall"
-                    } else {
-                        "Vault Stacks"
-                    },
+                    destination: entry_name(self.chamber),
                     cleared,
                     locked: !cleared,
                     nearby: self.in_return_threshold(),
@@ -1277,7 +1316,7 @@ impl Game {
                 (!self.in_detour()).then_some(Passage {
                     kind: Onward,
                     position: Vec2::new(0.0, edge),
-                    destination: chamber_name(self.chamber + 1),
+                    destination: entry_name(self.chamber + 1),
                     cleared,
                     locked: !cleared,
                     nearby: self.in_onward_threshold(),
@@ -1313,18 +1352,10 @@ impl Game {
         if !interact_edge {
             return;
         }
-        if floor
-            .door(DoorKind::Stop)
-            .is_some_and(|d| d.contains(self.player.pos))
-        {
-            self.enter_encounter(Encounter::Delivery);
-            return;
-        }
-        if floor
-            .door(DoorKind::Side)
-            .is_some_and(|d| d.contains(self.player.pos))
-        {
-            self.enter_encounter(Encounter::Detour);
+        match self.nearby_passage().map(|p| p.kind) {
+            Some(PassageKind::Delivery) => self.enter_encounter(Encounter::Delivery),
+            Some(PassageKind::Detour) => self.enter_encounter(Encounter::Detour),
+            _ => {}
         }
     }
 
@@ -3201,6 +3232,8 @@ mod tests {
 
         // Waves hold for the closing beat, then the run proper begins.
         let mut beat = 0;
+        let t_before_beat = g.time;
+        assert!(t_before_beat > 0.0, "drill practice runs the clock");
         while g.lesson.is_some() {
             assert!(g.enemies.is_empty());
             g.step(idle());
@@ -3210,7 +3243,7 @@ mod tests {
             (55..=65).contains(&beat),
             "closing beat lasted {beat} ticks"
         );
-        assert_eq!(g.time, 0.0);
+        assert!(g.time > t_before_beat, "the closing beat keeps counting");
         assert_eq!(g.player.pos, Vec2::ZERO);
         let mut spawned = false;
         for _ in 0..120 {
@@ -3265,6 +3298,26 @@ mod tests {
         enter_combat(&mut drilled);
         assert_eq!(after_drill(&mut drilled), second, "replaying the drill");
         assert_ne!(second, plain);
+    }
+
+    #[test]
+    fn skipping_the_drill_keeps_live_elapsed_time() {
+        let mut g = Game::new(11);
+        g.start_drill();
+        enter_combat(&mut g);
+        assert_eq!(g.lesson, Some(Lesson::Strike));
+        for _ in 0..120 {
+            g.step(idle());
+        }
+        let t = g.time;
+        assert!(t > 0.0, "drill play runs the clock");
+        g.skip_drill();
+        assert_eq!(g.lesson, None);
+        assert_eq!(g.time, t, "skipping does not rewind the clock");
+        assert_eq!(g.player.pos, Vec2::ZERO);
+        // The run proper keeps counting from that elapsed base.
+        g.step(idle());
+        assert_eq!(g.time, t + DT);
     }
 
     /// One enemy actually emerging from its mark.
@@ -4532,12 +4585,37 @@ mod tests {
 
     #[test]
     fn clearing_chambers_leads_through_the_vault_hall_to_the_office() {
+        use PassageKind::Onward;
         let mut g = Game::new(31);
         g.start();
         enter_combat(&mut g);
         assert_eq!(g.chamber, 1);
-        clear_chamber(&mut g);
+        assert_eq!(g.location_name(), "Sorting Floor");
+
+        clear_current(&mut g);
+        // The onward door advertises the actual next stop: the vault hall.
+        let onward = approach(&mut g, Onward);
+        assert_eq!(onward.destination, "Vault Stacks");
+        assert_eq!(
+            g.location_name(),
+            "Sorting Floor",
+            "still in the cleared chamber"
+        );
+        g.step(interact());
+        assert_eq!(g.phase, Phase::Choice);
+        // Choice is an inert phase: no live clock runs while the offer shows.
+        let t = g.time;
+        for _ in 0..30 {
+            g.step(idle());
+        }
+        assert_eq!(g.time, t, "choice does not tick the clock");
         g.choose(0);
+        assert_eq!(
+            g.location_name(),
+            "Vault Stacks",
+            "the advertised stop is the hall entered"
+        );
+
         let vault = g.floor().expect("chamber 2 is preceded by a hall");
         assert_eq!(
             (g.phase, g.chamber, vault.id),
@@ -4549,10 +4627,16 @@ mod tests {
 
         enter_combat(&mut g);
         assert_eq!(g.chamber, 2);
-        clear_chamber(&mut g);
+        assert_eq!(g.location_name(), "Dead Letter Vault");
+        clear_current(&mut g);
+        let onward = approach(&mut g, Onward);
+        assert_eq!(onward.destination, "Postmaster's Office");
+        g.step(interact());
+        assert_eq!(g.phase, Phase::Choice);
         g.choose(0);
         assert_eq!((g.phase, g.chamber), (Phase::Combat, 3));
         assert!(g.floor().is_none(), "the Office has no hall");
+        assert_eq!(g.location_name(), "Postmaster's Office");
         assert_eq!((g.player.pos, g.camera), (Vec2::ZERO, Vec2::ZERO));
     }
 

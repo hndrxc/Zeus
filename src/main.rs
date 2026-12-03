@@ -1,7 +1,8 @@
 //! DEAD LETTER / THE UNDERTOW POST: native GPUI shell.
 //!
-//! This file owns the window, the full-screen HUD, input capture and the
-//! fixed-step loop. Simulation lives in `engine`, drawing of the arena in `scene`.
+//! This file owns the window, input capture and the fixed-step loop. Simulation
+//! lives in `engine`, arena drawing in `scene`, and HUD/menu presentation in
+//! the child `ui` module.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -9,42 +10,21 @@ mod engine;
 mod floor;
 mod scene;
 mod settings;
+mod ui;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size, App,
-    Application, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    Stateful, Styled, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    px, size, App, AppContext, Application, Bounds, Context, FocusHandle, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
 };
 
-use engine::{
-    Boon, BoonPreview, Change, EnemyKind, Game, Input, Lesson, PassageKind, Phase, PickupKind,
-    Vec2, CAST_CHARGE_MULT, CAST_CHARGE_SECONDS, CHAMBERS, HEAL_BETWEEN_CHAMBERS,
-};
+use engine::{Boon, Game, Input, Phase, Vec2};
 use settings::{Settings, SettingsStore};
 
-// ---------------------------------------------------------------- palette ---
-const INK: u32 = 0x060f12; // abyss slate matching outer arena water
-const TEAL: u32 = 0x10353b;
-const TEAL_HI: u32 = 0x216268;
-const PEARL: u32 = 0xede8d8; // warm BotW parchment ivory
-const PEARL_DIM: u32 = 0x9ab0ac;
-const BRASS: u32 = 0xe5c148; // ancient gold
-const WAX: u32 = 0xe03c28; // crimson seal
-const GLOW: u32 = 0x5ce0d8; // luminous rune cyan
-
-const HUD_BG: u32 = 0x051013bf;
-const HUD_BG_SOFT: u32 = 0x0510138c;
-const HUD_BORDER: u32 = 0xede8d829;
-const HUD_RULE: u32 = 0xede8d822;
-
-const MONO: &str = "Consolas";
-const SERIF: &str = "Georgia";
-
 // ----------------------------------------------------------------- timing ---
-const STEP: f32 = 1.0 / 60.0;
+const STEP: f32 = engine::DT;
 const MAX_FRAME: f32 = 0.1;
 const MAX_STEPS_PER_TICK: u32 = 4;
 
@@ -75,6 +55,10 @@ fn metrics(vw: f32, vh: f32) -> Metrics {
 // ------------------------------------------------------------------ state ---
 #[derive(Default)]
 struct Held {
+    w: bool,
+    a: bool,
+    s: bool,
+    d: bool,
     up: bool,
     down: bool,
     left: bool,
@@ -91,6 +75,215 @@ struct Latch {
     cast: bool,
     dash: bool,
     interact: bool,
+}
+
+// ------------------------------------------------------------------- UI ---
+/// The shell's one visible interaction surface per frame. Main owns run state
+/// and input routing; the UI module reads the mode to decide what to show, and
+/// requests changes through `MenuAction`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiMode {
+    Title,
+    Play,
+    Choice,
+    Paused,
+    Settings,
+    Results,
+}
+
+/// A menu-level action requested by the UI, from a key or an explicit button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuAction {
+    Dispatch,
+    Resume,
+    Pause,
+    FreshRun,
+    Retry,
+    Drill,
+    Choose(usize),
+    SkipDrill,
+    OpenSettings,
+    CloseSettings,
+    ToggleAimMarker,
+    ToggleControlHints,
+    ResetSettings,
+}
+
+fn mode_for(settings_open: bool, paused: bool, phase: Phase) -> UiMode {
+    if settings_open {
+        return UiMode::Settings;
+    }
+    if paused {
+        return UiMode::Paused;
+    }
+    match phase {
+        Phase::Ready => UiMode::Title,
+        Phase::Choice => UiMode::Choice,
+        Phase::Won | Phase::Lost => UiMode::Results,
+        _ => UiMode::Play,
+    }
+}
+
+/// Headless input state machine: held keys, latches and the keyboard-aim flag.
+/// It owns every gameplay-press rule so the shell and its regression tests
+/// share exactly the same policy.
+#[derive(Default)]
+struct InputModel {
+    held: Held,
+    latch: Latch,
+    keyboard_aim: bool,
+}
+
+impl InputModel {
+    fn release_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Drop only combat-only strike/cast input, used when leaving combat.
+    fn release_combat(&mut self) {
+        self.held.strike_key = false;
+        self.held.cast_key = false;
+        self.held.lmb = false;
+        self.held.rmb = false;
+        self.latch.strike = false;
+        self.latch.cast = false;
+    }
+
+    /// Consume one fixed-step's latches (dash/interact/attack edges).
+    fn end_step(&mut self) {
+        self.latch = Latch::default();
+    }
+
+    /// Route a key-down through the current mode. Menu keys return an action to
+    /// perform; gameplay keys mutate held/latch state. Non-playable modes and
+    /// repeated events never arm gameplay input.
+    fn key_down(
+        &mut self,
+        mode: UiMode,
+        key: &str,
+        fresh: bool,
+        combat: bool,
+    ) -> Option<MenuAction> {
+        use MenuAction::*;
+        if !fresh {
+            return None;
+        }
+        Some(match mode {
+            UiMode::Settings => match key {
+                "1" => ToggleAimMarker,
+                "2" => ToggleControlHints,
+                "r" => ResetSettings,
+                "escape" => CloseSettings,
+                _ => return None,
+            },
+            UiMode::Title => match key {
+                "space" | "enter" => Dispatch,
+                "t" => Drill,
+                "o" => OpenSettings,
+                _ => return None,
+            },
+            UiMode::Paused => match key {
+                "escape" | "enter" => Resume,
+                "o" => OpenSettings,
+                _ => return None,
+            },
+            UiMode::Results => match key {
+                "enter" | "r" => FreshRun,
+                "t" => Drill,
+                "p" => Retry,
+                "o" => OpenSettings,
+                _ => return None,
+            },
+            UiMode::Choice => match key {
+                "1" => Choose(0),
+                "2" => Choose(1),
+                "3" => Choose(2),
+                "escape" => Pause,
+                _ => return None,
+            },
+            UiMode::Play => {
+                match key {
+                    "w" => self.held.w = true,
+                    "a" => self.held.a = true,
+                    "s" => self.held.s = true,
+                    "d" => self.held.d = true,
+                    "up" => self.held.up = true,
+                    "left" => self.held.left = true,
+                    "down" => self.held.down = true,
+                    "right" => self.held.right = true,
+                    "j" if combat => {
+                        self.held.strike_key = true;
+                        self.keyboard_aim = true;
+                        self.latch.strike = true;
+                    }
+                    "k" if combat => {
+                        self.held.cast_key = true;
+                        self.keyboard_aim = true;
+                        self.latch.cast = true;
+                    }
+                    "e" => self.latch.interact = true,
+                    "space" => self.latch.dash = true,
+                    "tab" if combat => return Some(SkipDrill),
+                    "escape" => return Some(Pause),
+                    _ => {}
+                }
+                return None;
+            }
+        })
+    }
+
+    fn key_up(&mut self, key: &str) {
+        match key {
+            "w" => self.held.w = false,
+            "a" => self.held.a = false,
+            "s" => self.held.s = false,
+            "d" => self.held.d = false,
+            "up" => self.held.up = false,
+            "left" => self.held.left = false,
+            "down" => self.held.down = false,
+            "right" => self.held.right = false,
+            "j" => self.held.strike_key = false,
+            "k" => self.held.cast_key = false,
+            _ => {}
+        }
+    }
+
+    /// Pointer buttons behave like their key counterparts: they engage held
+    /// attacks in combat and never drive menus.
+    fn primary_down(&mut self, combat: bool) {
+        if combat {
+            self.held.lmb = true;
+            self.latch.strike = true;
+        }
+    }
+
+    fn secondary_down(&mut self, combat: bool) {
+        if combat {
+            self.held.rmb = true;
+            self.latch.cast = true;
+        }
+    }
+
+    fn primary_up(&mut self) {
+        self.held.lmb = false;
+    }
+
+    fn secondary_up(&mut self) {
+        self.held.rmb = false;
+    }
+}
+
+fn movement_from_held(h: &Held) -> Vec2 {
+    let sx = (h.right || h.d) as i32 as f32 - (h.left || h.a) as i32 as f32;
+    let sy = (h.up || h.w) as i32 as f32 - (h.down || h.s) as i32 as f32;
+    // Screen right = (+x,+y), screen up = (-x,+y).
+    let (mut wx, mut wy) = (sx - sy, sx + sy);
+    let len = (wx * wx + wy * wy).sqrt();
+    if len > 0.0 {
+        wx /= len;
+        wy /= len;
+    }
+    Vec2::new(wx, wy)
 }
 
 // -------------------------------------------------------------- mail clock ---
@@ -140,11 +333,10 @@ impl MailClock {
 struct Shell {
     game: Game,
     focus: FocusHandle,
-    held: Held,
-    latch: Latch,
+    /// Headless held/latched input and keyboard-aim state.
+    input: InputModel,
     /// Last cursor position in window coordinates.
     mouse: Option<(f32, f32)>,
-    keyboard_aim: bool,
     paused: bool,
     acc: f32,
     viewport: (f32, f32),
@@ -219,10 +411,8 @@ impl Shell {
         Shell {
             game: Game::new(clock_seed()),
             focus,
-            held: Held::default(),
-            latch: Latch::default(),
+            input: InputModel::default(),
             mouse: None,
-            keyboard_aim: false,
             paused: false,
             acc: 0.0,
             viewport: DEFAULT_CLIENT,
@@ -239,15 +429,13 @@ impl Shell {
         }
     }
 
-    /// Window deactivated / focus lost: release everything, pause live combat.
+    /// Window deactivated / focus lost: release everything, pause live play
+    /// and the endorsement choice. Pause survives refocus.
     fn lose_focus(&mut self) {
-        self.held = Held::default();
-        self.latch = Latch::default();
-        if matches!(
-            self.game.phase,
-            Phase::Combat | Phase::Explore | Phase::Cleared
-        ) {
-            self.paused = true;
+        self.input.release_all();
+        match self.mode() {
+            UiMode::Play | UiMode::Choice => self.pause(),
+            _ => {}
         }
     }
 
@@ -259,34 +447,35 @@ impl Shell {
             self.game.start();
         }
         self.drilled = true;
-        self.acc = 0.0;
-        self.latch = Latch::default();
-        self.mail.reset();
+        self.reset_run_ui();
     }
 
     fn restart(&mut self, drill: bool) {
         let seed = self.game.seed().wrapping_add(0x9E37_79B9_7F4A_7C15) ^ clock_seed();
         self.game = Game::new(seed);
-        self.boons.clear();
-        self.paused = false;
         self.dispatch(drill);
     }
 
-    /// Same-seed retry of the finished run. Like `restart`, it keeps keys
-    /// that are still physically held.
+    /// Same-seed retry of the finished run: back to the first hall's entrance
+    /// with a clean input state (held, latches, accumulator and aim).
     fn retry(&mut self) {
         self.game.retry();
+        self.reset_run_ui();
+    }
+
+    fn reset_run_ui(&mut self) {
         self.boons.clear();
         self.paused = false;
         self.acc = 0.0;
-        self.latch = Latch::default();
+        self.input.release_all();
+        self.mouse = None;
         self.mail.reset();
     }
 
     fn skip_drill(&mut self) {
         if self.game.lesson.is_some() && !self.game.in_detour() {
             self.game.skip_drill();
-            self.latch = Latch::default();
+            self.input.end_step();
             self.acc = 0.0;
         }
     }
@@ -295,19 +484,18 @@ impl Shell {
         if self.game.phase == Phase::Choice && index < 3 {
             self.boons.push(self.game.choices[index]);
             self.game.choose(index);
-            self.latch = Latch::default();
+            self.input.end_step();
             self.acc = 0.0;
         }
     }
 
     fn can_open_settings(&self) -> bool {
-        self.game.phase == Phase::Ready || self.paused
+        matches!(self.game.phase, Phase::Ready | Phase::Won | Phase::Lost) || self.paused
     }
 
     fn open_settings(&mut self) {
         if self.can_open_settings() {
-            self.held = Held::default();
-            self.latch = Latch::default();
+            self.input.release_all();
             self.settings_error = None;
             self.settings_open = true;
         }
@@ -316,8 +504,7 @@ impl Shell {
     fn close_settings(&mut self) {
         self.settings_open = false;
         self.settings_error = None;
-        self.held = Held::default();
-        self.latch = Latch::default();
+        self.input.release_all();
         self.acc = 0.0;
     }
 
@@ -350,34 +537,14 @@ impl Shell {
         self.apply_settings(Settings::default());
     }
 
-    fn live(&self) -> bool {
-        matches!(
-            self.game.phase,
-            Phase::Combat | Phase::Explore | Phase::Cleared
-        ) && !self.paused
-    }
-
     fn build_input(&self) -> Input {
-        let h = &self.held;
-        let sx = h.right as i32 as f32 - h.left as i32 as f32;
-        let sy = h.up as i32 as f32 - h.down as i32 as f32;
-        // Screen right = (+x,+y), screen up = (-x,+y).
-        let (mut wx, mut wy) = (sx - sy, sx + sy);
-        let len = (wx * wx + wy * wy).sqrt();
-        if len > 0.0 {
-            wx /= len;
-            wy /= len;
-        }
-        let movement = Vec2::new(wx, wy);
-
+        let h = &self.input.held;
+        let movement = movement_from_held(h);
         let p = self.game.player.pos;
-        let aim = match self.mouse {
-            Some((mx, my)) if !self.keyboard_aim => {
-                let m = metrics(self.viewport.0, self.viewport.1);
-                scene::screen_to_world(mx - m.bx, my - m.by, m.bw, m.bh, &self.game)
-            }
-            _ => {
-                let f = if len > 0.0 {
+        let aim = match self.pointer_aim(metrics(self.viewport.0, self.viewport.1)) {
+            Some(a) => a,
+            None => {
+                let f = if movement.len() > 0.0 {
                     movement
                 } else {
                     self.game.player.facing
@@ -389,34 +556,47 @@ impl Shell {
         Input {
             movement,
             aim,
-            strike: h.strike_key || h.lmb || self.latch.strike,
-            cast: h.cast_key || h.rmb || self.latch.cast,
-            dash: self.latch.dash,
-            interact: self.latch.interact,
+            strike: h.strike_key || h.lmb || self.input.latch.strike,
+            cast: h.cast_key || h.rmb || self.input.latch.cast,
+            dash: self.input.latch.dash,
+            interact: self.input.latch.interact,
         }
     }
 
     fn tick(&mut self, dt: f32, cx: &mut Context<Self>) {
-        let phase = self.game.phase;
-        if phase == Phase::Ready || self.paused {
+        let mode = self.mode();
+        let play = mode == UiMode::Play;
+        let animate_choice = mode == UiMode::Choice && sorting_mail_eligible(&self.game);
+        if !self.focused || !(play || animate_choice) {
             self.acc = 0.0;
             return;
         }
+
         self.acc += dt.min(MAX_FRAME);
         let mut steps = 0;
-        while self.acc >= STEP {
-            if steps >= MAX_STEPS_PER_TICK {
+        while self.acc >= STEP && steps < MAX_STEPS_PER_TICK {
+            if play {
+                let previous = self.game.phase;
+                self.game.step(self.build_input());
+                self.input.end_step();
+                if previous == Phase::Combat && self.game.phase != Phase::Combat {
+                    self.input.release_combat();
+                }
+            }
+            self.mail.step(&self.game, false, true);
+            self.acc -= STEP;
+            steps += 1;
+
+            // Entering an overlay ends this batch and drops input from the
+            // previous room, even if a choice is made before the next tick.
+            if play && !self.game.phase.is_live() {
+                self.input.release_all();
                 self.acc = 0.0;
                 break;
             }
-            let input = self.build_input();
-            self.game.step(input);
-            // The mail clock rides the same fixed step, so it only ever
-            // repaints on the ticks the simulation already drives.
-            self.mail.step(&self.game, self.paused, self.focused);
-            self.latch = Latch::default();
-            self.acc -= STEP;
-            steps += 1;
+        }
+        if self.acc >= STEP {
+            self.acc = 0.0;
         }
         if steps > 0 {
             cx.notify();
@@ -427,83 +607,18 @@ impl Shell {
     fn key_down(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let fresh = !e.is_held;
-        if self.settings_open {
-            if fresh {
-                match key {
-                    "1" => self.toggle_aim_marker(),
-                    "2" => self.toggle_control_hints(),
-                    "r" => self.reset_settings(),
-                    "escape" => self.close_settings(),
-                    _ => {}
-                }
-            }
-            cx.notify();
-            return;
-        }
-        match key {
-            "o" if fresh && self.can_open_settings() => self.open_settings(),
-            "w" | "up" => self.held.up = true,
-            "s" | "down" => self.held.down = true,
-            "a" | "left" => self.held.left = true,
-            "d" | "right" => self.held.right = true,
-            "j" => {
-                self.held.strike_key = true;
-                self.keyboard_aim = true;
-                if fresh && self.game.phase == Phase::Combat && !self.paused {
-                    self.latch.strike = true;
-                }
-            }
-            "k" => {
-                self.held.cast_key = true;
-                self.keyboard_aim = true;
-                if fresh && self.game.phase == Phase::Combat && !self.paused {
-                    self.latch.cast = true;
-                }
-            }
-            "e" if fresh && self.live() => self.latch.interact = true,
-            "space" if fresh => match self.game.phase {
-                Phase::Ready => self.dispatch(false),
-                Phase::Combat | Phase::Explore | Phase::Cleared if !self.paused => {
-                    self.latch.dash = true
-                }
-                _ => {}
-            },
-            "enter" if fresh => match self.game.phase {
-                Phase::Ready => self.dispatch(false),
-                Phase::Won | Phase::Lost => self.restart(false),
-                Phase::Combat | Phase::Explore | Phase::Cleared if self.paused => self.resume(),
-                _ => {}
-            },
-            "tab" if fresh && self.live() && self.game.phase == Phase::Combat => self.skip_drill(),
-            "t" if fresh => match self.game.phase {
-                Phase::Ready => self.dispatch(true),
-                Phase::Won | Phase::Lost => self.restart(true),
-                _ => {}
-            },
-            "escape" if fresh => {
-                if self.paused {
-                    self.resume();
-                } else if matches!(
-                    self.game.phase,
-                    Phase::Combat | Phase::Explore | Phase::Cleared
-                ) {
-                    self.held = Held::default();
-                    self.latch = Latch::default();
-                    self.paused = true;
-                }
-            }
-            "r" if fresh => {
-                if matches!(self.game.phase, Phase::Won | Phase::Lost) {
-                    self.restart(false);
-                }
-            }
-            "p" if fresh && matches!(self.game.phase, Phase::Won | Phase::Lost) => self.retry(),
-            "1" if fresh => self.pick(0),
-            "2" if fresh => self.pick(1),
-            "3" if fresh => self.pick(2),
-            _ => {}
+        let mode = self.mode();
+        let combat = self.game.phase == Phase::Combat;
+        if let Some(action) = self.input.key_down(mode, key, fresh, combat) {
+            self.perform(action);
         }
         cx.notify();
+    }
+
+    fn pause(&mut self) {
+        self.input.release_all();
+        self.paused = true;
+        self.acc = 0.0;
     }
 
     fn resume(&mut self) {
@@ -512,54 +627,35 @@ impl Shell {
     }
 
     fn key_up(&mut self, e: &KeyUpEvent) {
-        match e.keystroke.key.as_str() {
-            "w" | "up" => self.held.up = false,
-            "s" | "down" => self.held.down = false,
-            "a" | "left" => self.held.left = false,
-            "d" | "right" => self.held.right = false,
-            "j" => self.held.strike_key = false,
-            "k" => self.held.cast_key = false,
-            _ => {}
-        }
+        self.input.key_up(e.keystroke.key.as_str());
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        if self.settings_open {
+        let mode = self.mode();
+        if mode == UiMode::Settings {
             // Settings swallows every press that is not on one of its controls.
             cx.notify();
             return;
         }
         self.mouse = Some((f32::from(e.position.x), f32::from(e.position.y)));
-        self.keyboard_aim = false;
-        if self.live() {
+        self.input.keyboard_aim = false;
+        // Background clicks never start, pause or resume anything; in play they
+        // only engage attacks (combat-only).
+        if mode == UiMode::Play {
             match e.button {
-                MouseButton::Left => {
-                    self.held.lmb = true;
-                    if self.game.phase == Phase::Combat {
-                        self.latch.strike = true;
-                    }
-                }
-                MouseButton::Right => {
-                    self.held.rmb = true;
-                    if self.game.phase == Phase::Combat {
-                        self.latch.cast = true;
-                    }
-                }
+                MouseButton::Left => self.input.primary_down(self.game.phase == Phase::Combat),
+                MouseButton::Right => self.input.secondary_down(self.game.phase == Phase::Combat),
                 _ => {}
             }
-        } else if self.game.phase == Phase::Ready && e.button == MouseButton::Left {
-            self.dispatch(false);
-        } else if self.paused && e.button == MouseButton::Left {
-            self.resume();
         }
         cx.notify();
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent) {
         match e.button {
-            MouseButton::Left => self.held.lmb = false,
-            MouseButton::Right => self.held.rmb = false,
+            MouseButton::Left => self.input.primary_up(),
+            MouseButton::Right => self.input.secondary_up(),
             _ => {}
         }
     }
@@ -568,1608 +664,51 @@ impl Shell {
         let p = (f32::from(e.position.x), f32::from(e.position.y));
         if self.mouse.map_or(true, |m| m != p) {
             self.mouse = Some(p);
-            self.keyboard_aim = false;
+            self.input.keyboard_aim = false;
         }
     }
-}
 
-/// Clickable menu row: keycap, label and optional ON/OFF state. The press is
-/// consumed here so it never reaches the whole-screen dispatch/resume/attack
-/// handler.
-fn menu_button(
-    id: &'static str,
-    key: &'static str,
-    label: String,
-    state: Option<bool>,
-    cx: &mut Context<Shell>,
-    action: impl Fn(&mut Shell) + 'static,
-) -> Stateful<Div> {
-    let mut row = div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(4.0))
-        .bg(rgba(HUD_BG))
-        .border_1()
-        .border_color(rgba(HUD_BORDER))
-        .cursor_pointer()
-        .hover(|s| s.border_color(rgb(GLOW)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _e: &MouseDownEvent, window, cx| {
-                window.focus(&this.focus);
-                action(this);
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(keycap(key))
-                .child(mono(label, 11.0, PEARL).font_weight(FontWeight::BOLD)),
-        );
-    if let Some(on) = state {
-        row = row.child(
-            mono(
-                if on { "ON" } else { "OFF" },
-                11.0,
-                if on { GLOW } else { PEARL_DIM },
-            )
-            .font_weight(FontWeight::BOLD),
-        );
+    /// The interaction surface shown this frame.
+    fn mode(&self) -> UiMode {
+        mode_for(self.settings_open, self.paused, self.game.phase)
     }
-    row
-}
 
-// --------------------------------------------------------------- widgets ----
-/// One preview line: label, current value, then the resulting value.
-fn preview_row(label: &str, before: String, after: String) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(1.0))
-        .child(mono(label.to_string(), 9.0, PEARL_DIM).font_weight(FontWeight::BOLD))
-        .child(mono(before, 10.0, PEARL_DIM))
-        .child(mono(format!("\u{2192} {after}"), 10.0, BRASS).font_weight(FontWeight::BOLD))
-}
-
-/// At most two decimals, trailing zeros and dot trimmed (14 -> "14", 18.9 -> "18.9").
-fn fmt_num(v: f32) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-/// Signed whole-percent change, e.g. " (+15%)".
-fn pct(before: f32, after: f32) -> String {
-    format!(" ({:+.0}%)", (after / before - 1.0) * 100.0)
-}
-
-fn num(c: &Change<f32>, unit: &str) -> (String, String) {
-    (
-        format!("{}{unit}", fmt_num(c.before)),
-        format!("{}{unit}", fmt_num(c.after)),
-    )
-}
-
-fn combo(c: &Change<[f32; 3]>) -> (String, String) {
-    let f = |a: &[f32; 3]| format!("{} / {} / {}", fmt_num(a[0]), fmt_num(a[1]), fmt_num(a[2]));
-    (f(&c.before), f(&c.after))
-}
-
-fn onoff(c: &Change<bool>) -> (String, String) {
-    let f = |b: bool| if b { "ON" } else { "OFF" }.to_string();
-    (f(c.before), f(c.after))
-}
-
-/// Concrete current -> resulting effects of an offered endorsement.
-fn preview_block(p: BoonPreview) -> Div {
-    let rows: Vec<(&str, (String, String))> = match p {
-        BoonPreview::StrikeDamage(c) => vec![("STRIKE DAMAGE 1/2/3", combo(&c))],
-        BoonPreview::StrikeReach(c) => {
-            let (b, a) = combo(&c);
-            let a = format!("{a}{}", pct(c.before[0], c.after[0]));
-            vec![("STRIKE REACH 1/2/3", (b, a))]
+    /// Apply a menu action requested by the UI (keyboard or explicit buttons).
+    fn perform(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Dispatch => self.dispatch(false),
+            MenuAction::Resume => self.resume(),
+            MenuAction::Pause => self.pause(),
+            MenuAction::FreshRun => self.restart(false),
+            MenuAction::Retry => self.retry(),
+            MenuAction::Drill if self.mode() == UiMode::Results => self.restart(true),
+            MenuAction::Drill => self.dispatch(true),
+            MenuAction::Choose(i) => self.pick(i),
+            MenuAction::SkipDrill => self.skip_drill(),
+            MenuAction::OpenSettings => self.open_settings(),
+            MenuAction::CloseSettings => self.close_settings(),
+            MenuAction::ToggleAimMarker => self.toggle_aim_marker(),
+            MenuAction::ToggleControlHints => self.toggle_control_hints(),
+            MenuAction::ResetSettings => self.reset_settings(),
         }
-        BoonPreview::Cast { damage, pierce } => vec![
-            ("CAST DAMAGE", num(&damage, "")),
-            ("CAST PIERCES", onoff(&pierce)),
-        ],
-        BoonPreview::CastCooldown(c) => vec![("CAST COOLDOWN", num(&c, "s"))],
-        BoonPreview::Dash {
-            cooldown,
-            invulnerability,
-        } => vec![
-            ("DASH COOLDOWN", num(&cooldown, "s")),
-            ("DASH INVULNERABILITY", num(&invulnerability, "s")),
-        ],
-        BoonPreview::Hull { max, on_entry } => vec![
-            (
-                "MAX HULL",
-                (format!("{:.0}", max.before), format!("{:.0}", max.after)),
-            ),
-            (
-                "HULL ON ENTRY",
-                (
-                    format!("{:.0}", on_entry.before.ceil()),
-                    format!("{:.0}", on_entry.after.ceil()),
-                ),
-            ),
-        ],
-        BoonPreview::HullPerKill(c) => vec![("HULL PER KILL", num(&c, ""))],
-        BoonPreview::MoveSpeed(c) => {
-            let (b, a) = num(&c, "");
-            vec![("MOVE SPEED", (b, format!("{a}{}", pct(c.before, c.after))))]
-        }
-        BoonPreview::DashLash { enabled, damage } => {
-            let f = |on: bool| {
-                if on {
-                    format!("{} DAMAGE + SHOVE", fmt_num(damage))
-                } else {
-                    "OFF".to_string()
-                }
-            };
-            vec![("DASH LASH", (f(enabled.before), f(enabled.after)))]
-        }
-    };
-    div().flex().flex_col().gap(px(7.0)).children(
-        rows.into_iter()
-            .map(|(label, (b, a))| preview_row(label, b, a)),
-    )
-}
-
-fn mono(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
-    div()
-        .font_family(MONO)
-        .text_size(px(size))
-        .text_color(rgb(color))
-        .whitespace_nowrap()
-        .child(s.into())
-}
-
-fn serif(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
-    div()
-        .font_family(SERIF)
-        .text_size(px(size))
-        .text_color(rgb(color))
-        .child(s.into())
-}
-
-fn rule(color: u32) -> Div {
-    div().w_full().h(px(1.0)).flex_none().bg(rgb(color))
-}
-
-fn rule_alpha(rgba_hex: u32) -> Div {
-    div().w_full().h(px(1.0)).flex_none().bg(rgba(rgba_hex))
-}
-
-fn hud_card() -> Div {
-    div()
-        .bg(rgba(HUD_BG))
-        .border_1()
-        .border_color(rgba(HUD_BORDER))
-        .rounded(px(4.0))
-}
-
-fn life_pips(frac: f32, total: usize, color: u32) -> Div {
-    let lit = (frac.clamp(0.0, 1.0) * total as f32).ceil() as usize;
-    let mut row = div().flex().flex_row().items_center().gap(px(3.0));
-    for i in 0..total {
-        let active = i < lit;
-        row = row.child(
-            div()
-                .w(px(13.0))
-                .h(px(10.0))
-                .rounded(px(2.0))
-                .bg(if active { rgb(color) } else { rgba(0x13282cc8) })
-                .border_1()
-                .border_color(if active { rgb(color) } else { rgba(0xede8d824) }),
-        );
-    }
-    row
-}
-
-fn gauge(frac: f32, color: u32) -> Div {
-    div()
-        .w_full()
-        .h(px(4.0))
-        .rounded(px(2.0))
-        .overflow_hidden()
-        .bg(rgba(0x13282cd8))
-        .child(
-            div()
-                .h_full()
-                .w(relative(frac.clamp(0.0, 1.0)))
-                .bg(rgb(color)),
-        )
-}
-
-fn keycap(label: impl Into<SharedString>) -> Div {
-    div()
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(3.0))
-        .bg(rgba(0xede8d816))
-        .border_1()
-        .border_color(rgba(0xede8d838))
-        .child(mono(label, 9.0, PEARL).font_weight(FontWeight::BOLD))
-}
-
-fn control_hint(key: &'static str, action: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(keycap(key))
-        .child(mono(action, 10.0, PEARL_DIM))
-}
-
-/// Defeat-screen panel naming the lethal attack and how to beat it next time.
-fn killing_blow_card(attacker: &'static str, hint: &'static str) -> Div {
-    hud_card()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .max_w(px(440.0))
-        .px(px(18.0))
-        .py(px(10.0))
-        .border_color(rgba(0xe03c2866))
-        .child(mono("KILLING BLOW", 9.0, WAX).font_weight(FontWeight::BOLD))
-        .child(
-            serif(attacker, 19.0, PEARL)
-                .font_weight(FontWeight::BOLD)
-                .line_height(px(22.0)),
-        )
-        .child(
-            div()
-                .font_family(MONO)
-                .text_size(px(11.0))
-                .text_color(rgb(PEARL_DIM))
-                .text_center()
-                .child(hint),
-        )
-}
-
-fn roman(n: usize) -> &'static str {
-    ["0", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"]
-        .get(n)
-        .copied()
-        .unwrap_or("?")
-}
-
-fn clock(t: f32) -> String {
-    let s = t.max(0.0) as u32;
-    format!("{:02}:{:02}", s / 60, s % 60)
-}
-
-// ----------------------------------------------------------------- render ---
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let vs = window.viewport_size();
-        let (vw, vh) = (f32::from(vs.width), f32::from(vs.height));
-        self.viewport = (vw, vh);
-        let m = metrics(vw, vh);
-
-        let aim = match self.mouse {
-            Some((mx, my))
-                if !self.keyboard_aim
-                    && matches!(
-                        self.game.phase,
-                        Phase::Combat | Phase::Explore | Phase::Cleared
-                    )
-                    && mx >= m.bx
-                    && mx <= m.bx + m.bw
-                    && my >= m.by
-                    && my <= m.by + m.bh =>
-            {
-                Some(scene::screen_to_world(
-                    mx - m.bx,
-                    my - m.by,
-                    m.bw,
-                    m.bh,
-                    &self.game,
-                ))
-            }
-            _ => None,
-        };
-        let aim = if self.settings.show_aim_marker {
-            aim
-        } else {
-            None
-        };
-
-        div()
-            .id("dead-letter")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| this.key_down(e, cx)))
-            .on_key_up(cx.listener(|this, e: &KeyUpEvent, _w, _cx| this.key_up(e)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, w, cx| this.mouse_down(e, w, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, w, cx| this.mouse_down(e, w, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseUpEvent, _w, _cx| this.mouse_up(e)),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseUpEvent, _w, _cx| this.mouse_up(e)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseUpEvent, _w, _cx| this.mouse_up(e)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseUpEvent, _w, _cx| this.mouse_up(e)),
-            )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _w, _cx| this.mouse_move(e)))
-            .relative()
-            .size_full()
-            .bg(rgb(INK))
-            .text_color(rgb(PEARL))
-            .overflow_hidden()
-            .cursor_crosshair()
-            .child(scene::render(
-                &self.game,
-                aim,
-                m.bw,
-                m.bh,
-                if sorting_mail_eligible(&self.game) {
-                    Some(self.mail.elapsed)
-                } else {
-                    None
-                },
-            ))
-            .child(self.hud_top_left())
-            .children(self.hud_boss())
-            .child(self.hud_top_right())
-            .children(self.hud_drill(cx))
-            .children(self.hud_hall_card())
-            .children(self.hud_locked_prompt())
-            .children(self.overlay(m, cx))
-            .when(
-                self.settings.show_control_hints
-                    && (self.paused || self.game.phase == Phase::Ready),
-                |root| root.child(self.hud_bottom_controls()),
-            )
-            .when(self.settings_open, |root| {
-                root.child(self.settings_panel(cx))
-            })
-    }
-}
-
-impl Shell {
-    /// Discoverable entry point shown on the title and pause screens.
-    fn settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        menu_button(
-            "open-settings",
-            "O",
-            "SETTINGS".to_string(),
-            None,
-            cx,
-            |this| this.open_settings(),
-        )
     }
 
-    fn settings_panel(&self, cx: &mut Context<Self>) -> Div {
-        let s = self.settings;
-        let mut panel = hud_card()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w(px(360.0))
-            .px(px(22.0))
-            .py(px(18.0))
-            .border_color(rgb(BRASS))
-            .child(
-                mono("PREFERENCES \u{00b7} SAVED PER USER", 9.0, BRASS)
-                    .font_weight(FontWeight::BOLD),
-            )
-            .child(
-                serif("Settings", 28.0, PEARL)
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(32.0)),
-            )
-            .child(rule_alpha(0xe5c14855))
-            .child(menu_button(
-                "set-aim-marker",
-                "1",
-                "AIM MARKER".to_string(),
-                Some(s.show_aim_marker),
-                cx,
-                |this| this.toggle_aim_marker(),
-            ))
-            .child(menu_button(
-                "set-control-hints",
-                "2",
-                "CONTROL HINTS".to_string(),
-                Some(s.show_control_hints),
-                cx,
-                |this| this.toggle_control_hints(),
-            ))
-            .child(menu_button(
-                "set-reset",
-                "R",
-                "RESET DEFAULTS".to_string(),
-                None,
-                cx,
-                |this| this.reset_settings(),
-            ))
-            .child(menu_button(
-                "set-back",
-                "ESC",
-                "BACK".to_string(),
-                None,
-                cx,
-                |this| this.close_settings(),
-            ));
-        if let Some(err) = &self.settings_error {
-            panel = panel.child(
-                mono(err.clone(), 10.0, WAX)
-                    .whitespace_normal()
-                    .font_weight(FontWeight::BOLD),
-            );
-        }
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x040b0df2))
-            .cursor_default()
-            .occlude()
-            .child(panel)
-    }
-
-    fn doc_no(&self) -> String {
-        format!(
-            "UT-{:04}-{}",
-            self.game.seed() % 10_000,
-            roman(self.game.chamber.max(1).min(9))
-        )
-    }
-
-    /// Top-left HUD cluster: BotW-style Hull pips, ability cooldown gauges, and endorsements.
-    fn hud_top_left(&self) -> Div {
-        let p = &self.game.player;
-        let hull = if p.max_hp > 0.0 { p.hp / p.max_hp } else { 0.0 };
-        let low_hull = hull < 0.34;
-        let hull_color = if low_hull { WAX } else { GLOW };
-
-        let frac = |cd: f32, max: f32| {
-            if cd <= 0.0 || max <= 0.0 {
-                1.0
-            } else {
-                1.0 - cd / max
-            }
-        };
-        let dash_ready = p.dash_cooldown <= 0.0;
-        let cast_ready = p.cast_cooldown <= 0.0;
-        let dash_frac = frac(p.dash_cooldown, p.dash_cooldown_max);
-        let cast_frac = frac(p.cast_cooldown, p.cast_cooldown_set);
-        let cd_text = |cd: f32| {
-            if cd <= 0.0 {
-                "READY".to_string()
-            } else {
-                format!("{:.1}s", cd)
-            }
-        };
-
-        let hull_card = hud_card()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(mono("HULL INTEGRITY", 11.0, PEARL_DIM))
-                    .child(
-                        mono(
-                            format!("{:.0} / {:.0}", p.hp.max(0.0).ceil(), p.max_hp),
-                            11.0,
-                            if low_hull { WAX } else { PEARL },
-                        )
-                        .font_weight(FontWeight::BOLD),
-                    ),
-            )
-            .child(life_pips(hull, 12, hull_color));
-
-        let ability_pill =
-            |name: &'static str, status: String, f: f32, ready: bool, c: u32, dim_c: u32| {
-                hud_card()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .w(px(104.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .justify_between()
-                            .child(mono(name, 11.0, PEARL_DIM))
-                            .child(
-                                mono(status, 12.0, if ready { c } else { PEARL_DIM })
-                                    .font_weight(FontWeight::BOLD),
-                            ),
-                    )
-                    .child(gauge(f, if ready { c } else { dim_c }))
-            };
-
-        let abilities_row = div()
-            .flex()
-            .flex_row()
-            .gap(px(8.0))
-            .child(ability_pill(
-                "DASH",
-                cd_text(p.dash_cooldown),
-                dash_frac,
-                dash_ready,
-                GLOW,
-                TEAL_HI,
-            ))
-            .child(ability_pill(
-                "CAST",
-                cd_text(p.cast_cooldown),
-                cast_frac,
-                cast_ready,
-                BRASS,
-                0x7a6a2a,
-            ));
-
-        let mut endorsements = div().flex().flex_col().gap(px(4.0));
-        for (i, b) in self.boons.iter().enumerate() {
-            endorsements = endorsements.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(3.0))
-                    .bg(rgba(HUD_BG_SOFT))
-                    .border_1()
-                    .border_color(rgba(HUD_BORDER))
-                    .child(mono(roman(i + 1), 9.0, BRASS).font_weight(FontWeight::BOLD))
-                    .child(mono(b.title(), 11.0, PEARL)),
-            );
-        }
-
-        let charge = self.game.cast_speed_remaining();
-        let cue = self.game.pickup_cue();
-
-        div()
-            .absolute()
-            .top(px(18.0))
-            .left(px(22.0))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(8.0))
-            .child(hull_card)
-            .child(abilities_row)
-            // Cast-charge boost: remaining simulation seconds and a depleting
-            // gauge, only while the boost is actually active.
-            .when(charge > 0.0, |hud| {
-                let frac = (charge / CAST_CHARGE_SECONDS).clamp(0.0, 1.0);
-                hud.child(
-                    hud_card()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .w(px(104.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .border_color(rgb(BRASS))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_baseline()
-                                .justify_between()
-                                .child(mono("CAST CHARGE", 9.0, PEARL_DIM))
-                                .child(
-                                    mono(format!("{:.1}s", charge), 12.0, BRASS)
-                                        .font_weight(FontWeight::BOLD),
-                                ),
-                        )
-                        .child(gauge(frac, BRASS)),
-                )
-            })
-            .when(!self.boons.is_empty(), |hud| hud.child(endorsements))
-            // Collection cue: brief notice straight from the engine while a
-            // pickup was just taken. No status when nothing was collected.
-            .when(cue.is_some(), |hud| {
-                let (title, sub) = match cue.unwrap() {
-                    PickupKind::FirstAid => (
-                        "FIRST AID",
-                        format!("+{:.0} HULL", self.game.first_aid_healed()),
-                    ),
-                    PickupKind::CastSpeed => ("CAST BOOST", "FASTER CASTS".to_string()),
-                };
-                hud.child(
-                    hud_card()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .border_color(rgb(BRASS))
-                        .child(mono(title, 10.0, GLOW).font_weight(FontWeight::BOLD))
-                        .child(mono(sub, 11.0, PEARL).font_weight(FontWeight::BOLD)),
-                )
-            })
-    }
-
-    /// Top-center HUD: BotW-style cinematic boss health bar when the Postmaster is present.
-    fn hud_boss(&self) -> Option<Div> {
-        let b = self
-            .game
-            .enemies
-            .iter()
-            .find(|e| e.kind == EnemyKind::Postmaster)?;
-        let f = if b.max_hp > 0.0 {
-            (b.hp / b.max_hp).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let subtitle = if b.phase2 {
-            "POSTMASTER'S OFFICE \u{00b7} SECOND SHIFT"
-        } else {
-            "POSTMASTER'S OFFICE \u{00b7} CHIEF AUTOMATON"
-        };
-
-        Some(
-            div()
-                .absolute()
-                .top(px(18.0))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    hud_card()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .w(px(360.0))
-                        .px(px(16.0))
-                        .py(px(9.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_baseline()
-                                .justify_between()
-                                .child(mono(
-                                    subtitle,
-                                    9.0,
-                                    if b.phase2 { BRASS } else { PEARL_DIM },
-                                ))
-                                .child(
-                                    mono(format!("{:.0}%", f * 100.0), 10.0, WAX)
-                                        .font_weight(FontWeight::BOLD),
-                                ),
-                        )
-                        .child(
-                            serif("The Postmaster", 19.0, PEARL)
-                                .font_weight(FontWeight::BOLD)
-                                .line_height(px(21.0)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(6.0))
-                                .rounded(px(2.0))
-                                .overflow_hidden()
-                                .bg(rgba(0x13282ce0))
-                                .border_1()
-                                .border_color(rgba(0xede8d838))
-                                .child(div().h_full().w(relative(f)).bg(rgb(WAX))),
-                        ),
-                ),
-        )
-    }
-
-    /// Top-right HUD cluster: Chamber location title, progress pips, and run telemetry.
-    fn hud_top_right(&self) -> Div {
-        let g = &self.game;
-        let ch = g.chamber.max(1);
-        // Marked entry points count: those clerks are already on their way.
-        let hostiles = g.enemies.len() + g.arrivals.len();
-
-        let (phase_text, phase_color) = if self.paused {
-            ("PAUSED", BRASS)
-        } else {
-            match g.phase {
-                Phase::Ready => ("STANDBY", GLOW),
-                Phase::Explore => ("EN ROUTE", GLOW),
-                Phase::Combat if g.in_detour() => ("SIDE ENCOUNTER", BRASS),
-                Phase::Combat if g.lesson.is_some() => ("DRILL", GLOW),
-                Phase::Combat => ("UNDER TOW", WAX),
-                Phase::Choice => ("ENDORSEMENT DUE", BRASS),
-                Phase::Cleared => ("CLEARED", GLOW),
-                Phase::Won => ("DELIVERED", BRASS),
-                Phase::Lost => ("RETURNED", WAX),
-            }
-        };
-
-        let mut bays = div().flex().flex_row().gap(px(4.0)).w_full();
-        for i in 1..=CHAMBERS {
-            let c = if i < ch || g.phase == Phase::Won {
-                BRASS
-            } else if i == ch && g.phase != Phase::Ready {
-                GLOW
-            } else {
-                TEAL_HI
-            };
-            bays = bays.child(div().flex_1().h(px(3.0)).rounded(px(1.5)).bg(rgb(c)));
-        }
-
-        let detour = g.in_detour();
-        let (loc_title, loc_sub) = if detour {
-            (g.detour_name(), "OPTIONAL STOP".to_string())
-        } else {
-            (
-                engine::chamber_name(ch),
-                format!("CH {}/{}", roman(ch.min(9)), roman(CHAMBERS)),
-            )
-        };
-        let location_card = hud_card()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(5.0))
-            .min_w(px(210.0))
-            .px(px(13.0))
-            .py(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .gap(px(10.0))
-                    .child(mono(phase_text, 9.0, phase_color).font_weight(FontWeight::BOLD))
-                    .child(mono(format!("DOC {}", self.doc_no()), 9.0, PEARL_DIM)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .justify_between()
-                    .w_full()
-                    .gap(px(12.0))
-                    .child(
-                        serif(loc_title, 17.0, PEARL)
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(19.0)),
-                    )
-                    .child(mono(loc_sub, 10.0, BRASS).font_weight(FontWeight::BOLD)),
-            )
-            .child(bays);
-
-        let stat_cell = |label: &'static str, val: String, vc: u32| {
-            div()
-                .flex()
-                .flex_row()
-                .items_baseline()
-                .gap(px(5.0))
-                .child(mono(label, 9.0, PEARL_DIM))
-                .child(mono(val, 11.0, vc).font_weight(FontWeight::BOLD))
-        };
-
-        let v_sep = || div().w(px(1.0)).h(px(11.0)).bg(rgba(HUD_RULE));
-
-        let telemetry_card = hud_card()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(5.0))
-            .child(stat_cell(
-                "HOSTILES",
-                format!("{}", hostiles),
-                if hostiles > 0 { WAX } else { PEARL_DIM },
-            ))
-            .child(v_sep())
-            .child(stat_cell("SORTED", format!("{}", g.kills), PEARL))
-            .child(v_sep())
-            .child(stat_cell("TIME", clock(g.time), PEARL));
-
-        // Halls have no hostiles; keep the corner clear for the doorways.
-        div()
-            .absolute()
-            .top(px(18.0))
-            .right(px(22.0))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(8.0))
-            .child(location_card)
-            .when(g.phase != Phase::Explore, |col| col.child(telemetry_card))
-    }
-
-    /// Bottom-centre combat HUD during the opening drill: the action being
-    /// asked for, both ways to perform it, and a skip control. Progress comes
-    /// from `Game::lesson`.
-    fn hud_drill(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let lesson = self.game.lesson?;
-        if self.paused || self.game.phase != Phase::Combat || self.game.in_detour() {
+    /// Aim under the pointer: one shared projection for controls and marker.
+    fn pointer_aim(&self, m: Metrics) -> Option<Vec2> {
+        let (mx, my) = self.mouse?;
+        if self.input.keyboard_aim {
             return None;
         }
-        let (title, keys, detail): (&str, &[&str], &str) = match lesson {
-            Lesson::Strike => (
-                "Strike",
-                &["LMB", "J"],
-                "Swing the franking blade toward your aim. Aim with the mouse, or turn with \
-                 WASD / arrows. Three swings in a row chain into a heavier finisher.",
-            ),
-            Lesson::Cast => (
-                "Cast",
-                &["RMB", "K"],
-                "Throw a sealed letter toward your aim. It recharges after each throw.",
-            ),
-            Lesson::Dash => (
-                "Dash",
-                &["SPACE"],
-                "Slip through danger: nothing can hurt the courier mid-dash. Dash the way you \
-                 are moving.",
-            ),
-            Lesson::Complete => (
-                "Drill complete",
-                &[],
-                "The Sorting Floor opens. Clerks inbound.",
-            ),
-        };
-
-        let mut pips = div().flex().flex_row().gap(px(4.0));
-        for i in 0..Lesson::STEPS.len() {
-            let lit = i < lesson.done();
-            let current = i == lesson.done();
-            pips = pips.child(div().w(px(18.0)).h(px(4.0)).rounded(px(2.0)).bg(if lit {
-                rgb(GLOW)
-            } else if current {
-                rgb(PEARL_DIM)
-            } else {
-                rgba(0x13282cc8)
-            }));
-        }
-
-        let mut prompt = div().flex().flex_row().items_center().gap(px(6.0));
-        for (i, key) in keys.iter().enumerate() {
-            if i > 0 {
-                prompt = prompt.child(mono("OR", 9.0, PEARL_DIM));
-            }
-            prompt = prompt.child(keycap(*key));
-        }
-
-        let skip = div()
-            .id("skip-drill")
-            .px(px(10.0))
-            .py(px(3.0))
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(rgba(HUD_BORDER))
-            .cursor_pointer()
-            .hover(|s| s.border_color(rgb(GLOW)))
-            // Handle the press here, not as a click, so the arena never sees
-            // it as a strike.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
-                    this.skip_drill();
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(mono("TAB \u{00b7} SKIP DRILL", 9.0, PEARL_DIM));
-
-        Some(
-            div()
-                .absolute()
-                .bottom(px(28.0))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    hud_card()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(7.0))
-                        .max_w(px(460.0))
-                        .px(px(20.0))
-                        .py(px(12.0))
-                        .border_color(rgb(TEAL_HI))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    mono("OPENING DRILL", 9.0, GLOW).font_weight(FontWeight::BOLD),
-                                )
-                                .child(pips),
-                        )
-                        .child(
-                            serif(title, 24.0, PEARL)
-                                .font_weight(FontWeight::BOLD)
-                                .line_height(px(26.0)),
-                        )
-                        .when(!keys.is_empty(), |card| card.child(prompt))
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_size(px(11.0))
-                                .text_color(rgb(PEARL_DIM))
-                                .text_center()
-                                .child(detail),
-                        )
-                        .when(lesson != Lesson::Complete, |card| card.child(skip)),
-                ),
-        )
-    }
-
-    /// Bottom-centre hall card: the route objective while walking an explorable
-    /// hall (`Explore` or `Cleared`), plus the nearby door prompt when the
-    /// courier stands at a passage. The full control hints show on pause, as
-    /// in a chamber.
-    fn hud_hall_card(&self) -> Option<Div> {
-        if self.paused || !matches!(self.game.phase, Phase::Explore | Phase::Cleared) {
+        if mx < m.bx || mx > m.bx + m.bw || my < m.by || my > m.by + m.bh {
             return None;
         }
-        let g = &self.game;
-        let cleared = g.phase == Phase::Cleared;
-
-        let mut card = hud_card()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.0))
-            .max_w(px(480.0))
-            .px(px(18.0))
-            .py(px(8.0))
-            .border_color(rgb(TEAL_HI));
-
-        if cleared {
-            let (title, sub) = if g.in_detour() {
-                ("SIDE ENCOUNTER CLEARED", "THE OPTIONAL ROOM IS SORTED.")
-            } else {
-                ("DELIVERY CLEARED", "THE REQUIRED STOP IS SORTED.")
-            };
-            card = card
-                .child(mono(title, 9.0, GLOW).font_weight(FontWeight::BOLD))
-                .child(mono(sub, 11.0, PEARL));
-            // The return door is always open here; the onward door appears
-            // unless the courier is still inside the side room.
-            if let Some(r) = g.passages().find(|p| p.kind == PassageKind::Return) {
-                card = card.child(mono(format!("RETURN TO {}", r.destination), 11.0, PEARL));
-            }
-            if let Some(o) = g.passages().find(|p| p.kind == PassageKind::Onward) {
-                card = card.child(mono(format!("ONWARD TO {}", o.destination), 11.0, PEARL));
-            }
-        } else {
-            let line = match g.passages().find(|p| p.kind == PassageKind::Delivery) {
-                Some(d) => format!("Follow the hall to the {}.", d.destination),
-                None => "Follow the hall to the chamber door.".to_string(),
-            };
-            card = card
-                .child(mono("DELIVERY ROUTE", 9.0, GLOW).font_weight(FontWeight::BOLD))
-                .child(mono(line, 11.0, PEARL));
-            if let Some(d) = g
-                .passages()
-                .find(|p| p.kind == PassageKind::Detour && !p.cleared)
-            {
-                card = card.child(mono(
-                    format!(
-                        "AN OPTIONAL SIDE ENCOUNTER WAITS \u{00b7} {}",
-                        d.destination
-                    ),
-                    10.0,
-                    PEARL_DIM,
-                ));
-            }
-        }
-
-        // Nearby door prompt: the closest passage underfoot, locked or not.
-        if let Some(p) = g.passages().filter(|p| p.nearby).min_by(|a, b| {
-            let da = (a.position - g.player.pos).len_sq();
-            let db = (b.position - g.player.pos).len_sq();
-            da.total_cmp(&db)
-        }) {
-            if p.locked {
-                card = card.child(
-                    div()
-                        .mt(px(2.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(keycap("LOCKED"))
-                        .child(mono(p.destination, 11.0, PEARL_DIM)),
-                );
-            } else {
-                let verb = if (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour)
-                    && p.cleared
-                {
-                    "REVISIT"
-                } else if p.kind == PassageKind::Delivery {
-                    "ENTER"
-                } else if p.kind == PassageKind::Detour {
-                    "ENTER DETOUR"
-                } else if p.kind == PassageKind::Return {
-                    "RETURN"
-                } else {
-                    "CONTINUE"
-                };
-                let mut row = div()
-                    .mt(px(2.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .child(keycap("E"))
-                    .child(
-                        mono(format!("{verb} {}", p.destination), 11.0, PEARL)
-                            .font_weight(FontWeight::BOLD),
-                    );
-                if p.cleared && (p.kind == PassageKind::Delivery || p.kind == PassageKind::Detour) {
-                    row = row.child(mono("CLEARED", 9.0, GLOW).font_weight(FontWeight::BOLD));
-                }
-                card = card.child(row);
-            }
-        }
-
-        Some(
-            div()
-                .absolute()
-                .bottom(px(14.0))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(card),
-        )
-    }
-
-    /// Show the nearest locked threshold in combat, without competing with the drill.
-    fn hud_locked_prompt(&self) -> Option<Div> {
-        let g = &self.game;
-        if self.paused || g.phase != Phase::Combat || (g.lesson.is_some() && !g.in_detour()) {
-            return None;
-        }
-        let p = g
-            .passages()
-            .filter(|p| p.nearby && p.locked)
-            .min_by(|a, b| {
-                let da = (a.position - g.player.pos).len_sq();
-                let db = (b.position - g.player.pos).len_sq();
-                da.total_cmp(&db)
-            })?;
-        Some(
-            div()
-                .absolute()
-                .bottom(px(14.0))
-                .left_0()
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    hud_card()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .border_color(rgb(TEAL_HI))
-                        .child(keycap("LOCKED"))
-                        .child(mono(p.destination, 11.0, PEARL_DIM)),
-                ),
-        )
-    }
-
-    /// Bottom-center HUD: subtle BotW-style control button prompts.
-    fn hud_bottom_controls(&self) -> Div {
-        let hall = matches!(self.game.phase, Phase::Explore | Phase::Cleared);
-        div()
-            .absolute()
-            .bottom(px(14.0))
-            .left_0()
-            .w_full()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(14.0))
-                    .px(px(14.0))
-                    .py(px(5.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(HUD_BG_SOFT))
-                    .border_1()
-                    .border_color(rgba(HUD_BORDER))
-                    .child(control_hint("WASD / ARROWS", "Move"))
-                    .child(control_hint("MOUSE", "Aim"))
-                    .when(!hall, |row| {
-                        row.child(control_hint("LMB / J", "Strike"))
-                            .child(control_hint("RMB / K", "Cast"))
-                    })
-                    .child(control_hint("SPACE", "Dash"))
-                    .child(control_hint("ESC", "Pause"))
-                    .when(hall, |row| row.child(control_hint("E", "Doors")))
-                    .when(self.game.phase == Phase::Explore, |row| {
-                        row.child(mono("STRIKE AND CAST BEGIN AT THE CHAMBER", 9.0, PEARL_DIM))
-                    }),
-            )
-    }
-
-    fn overlay(&self, m: Metrics, cx: &mut Context<Self>) -> Option<Div> {
-        let veil = |d: Div| {
-            d.absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(16.0))
-                .bg(rgba(0x040b0dd8))
-        };
-
-        if self.paused {
-            let p = &self.game.player;
-            let mut panel = veil(div())
-                .child(mono("HELD AT THE TIDELINE", 10.0, BRASS))
-                .child(
-                    serif("Paused", 38.0, PEARL)
-                        .font_weight(FontWeight::BOLD)
-                        .line_height(px(42.0)),
-                )
-                .child(rule_alpha(0xe5c14855).w(px(260.0)))
-                .child(mono(
-                    format!(
-                        "CHAMBER {}/{} \u{00b7} HULL {:.0}/{:.0} \u{00b7} {} SORTED \u{00b7} {}",
-                        self.game.chamber.max(1),
-                        CHAMBERS,
-                        p.hp.max(0.0).ceil(),
-                        p.max_hp,
-                        self.game.kills,
-                        clock(self.game.time)
-                    ),
-                    11.0,
-                    PEARL_DIM,
-                ));
-
-            let charge = self.game.cast_speed_remaining();
-            if charge > 0.0 {
-                panel = panel.child(mono(
-                    format!(
-                        "CAST CHARGE ACTIVE \u{00b7} {:.0}% COOLDOWN \u{00b7} {:.1}s REMAINING",
-                        CAST_CHARGE_MULT * 100.0,
-                        charge
-                    ),
-                    10.0,
-                    BRASS,
-                ));
-            }
-
-            if !self.boons.is_empty() {
-                let mut list = div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .rounded(px(4.0))
-                    .bg(rgba(HUD_BG))
-                    .border_1()
-                    .border_color(rgba(HUD_BORDER));
-                for (i, b) in self.boons.iter().enumerate() {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .gap(px(8.0))
-                            .child(mono(roman(i + 1), 10.0, BRASS).font_weight(FontWeight::BOLD))
-                            .child(mono(b.title(), 11.0, PEARL).font_weight(FontWeight::BOLD))
-                            .child(mono(
-                                format!("\u{2014} {}", b.description()),
-                                10.0,
-                                PEARL_DIM,
-                            )),
-                    );
-                }
-                panel = panel.child(list);
-            }
-
-            let panel = panel.child(self.settings_button(cx));
-
-            return Some(
-                panel.child(
-                    div()
-                        .mt(px(4.0))
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(HUD_BG))
-                        .border_1()
-                        .border_color(rgb(BRASS))
-                        .child(
-                            mono("PRESS ESC, ENTER OR CLICK TO RESUME", 11.0, PEARL)
-                                .font_weight(FontWeight::BOLD),
-                        ),
-                ),
-            );
-        }
-
-        match self.game.phase {
-            Phase::Ready => Some(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(64.0))
-                    .pb(px(64.0))
-                    .child(
-                        hud_card()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(28.0))
-                            .py(px(16.0))
-                            .child(
-                                mono("THE UNDERTOW POST \u{00b7} FORM 7-B", 10.0, BRASS)
-                                    .font_weight(FontWeight::BOLD),
-                            )
-                            .child(
-                                serif("DEAD LETTER", 44.0, PEARL)
-                                    .font_weight(FontWeight::BOLD)
-                                    .line_height(px(46.0)),
-                            )
-                            .child(rule_alpha(0xe5c14866).w(px(220.0)))
-                            .child(mono("NO ADDRESS BEYOND THE TIDE", 10.0, PEARL_DIM)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                hud_card()
-                                    .px(px(20.0))
-                                    .py(px(9.0))
-                                    .border_color(rgb(BRASS))
-                                    .child(
-                                        mono(
-                                            "PRESS ENTER, SPACE OR CLICK TO DISPATCH",
-                                            11.0,
-                                            PEARL,
-                                        )
-                                        .font_weight(FontWeight::BOLD),
-                                    ),
-                            )
-                            .child(mono(
-                                // The title screen only shows before the session's first
-                                // dispatch, which always opens with the drill.
-                                "A SHORT DRILL OPENS THE FIRST DELIVERY \u{00b7} TAB SKIPS IT",
-                                10.0,
-                                PEARL_DIM,
-                            ))
-                            .child(self.settings_button(cx)),
-                    ),
-            ),
-            Phase::Choice => {
-                let sorting = self.game.chamber == 1;
-                let card_w = ((m.bw - 120.0) / 3.0).clamp(180.0, 260.0);
-                let mut cards = div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(if sorting { 12.0 } else { 16.0 }));
-                for i in 0..3 {
-                    let b = self.game.choices[i];
-                    cards = cards.child(
-                        div()
-                            .id(("boon", i))
-                            .flex()
-                            .flex_col()
-                            .gap(px(if sorting { 6.0 } else { 10.0 }))
-                            .w(px(card_w))
-                            .p(px(if sorting { 12.0 } else { 16.0 }))
-                            .rounded(px(4.0))
-                            .bg(rgba(0x071a1ef0))
-                            .border_1()
-                            .border_color(rgb(BRASS))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(TEAL)).border_color(rgb(GLOW)))
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                this.pick(i);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(mono(
-                                        format!("ENDORSEMENT {}", roman(i + 1)),
-                                        9.0,
-                                        PEARL_DIM,
-                                    ))
-                                    .child(keycap(format!("{}", i + 1))),
-                            )
-                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
-                            .child(
-                                serif(b.title(), if sorting { 17.0 } else { 19.0 }, PEARL)
-                                    .font_weight(FontWeight::BOLD),
-                            )
-                            .when(!sorting, |card| card.child(rule(TEAL_HI)))
-                            .child(preview_block(self.game.boon_preview(b))),
-                    );
-                }
-                let panel = if sorting {
-                    // Keep the whole parcel route above the cards and their scrim.
-                    div()
-                        .absolute()
-                        .bottom(px(14.0))
-                        .left_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(240.0))
-                                .bg(linear_gradient(
-                                    0.0,
-                                    linear_color_stop(rgba(0x040b0de8), 0.0),
-                                    linear_color_stop(rgba(0x040b0d00), 1.0),
-                                )),
-                        )
-                } else {
-                    veil(div())
-                };
-                Some(
-                    panel
-                        .child(
-                            mono(
-                                format!(
-                                    "CHAMBER {} SORTED \u{00b7} +{:.0} HULL ON ENTRY",
-                                    roman(self.game.chamber.min(9)),
-                                    HEAL_BETWEEN_CHAMBERS
-                                ),
-                                10.0,
-                                BRASS,
-                            )
-                            .font_weight(FontWeight::BOLD),
-                        )
-                        .child(
-                            serif(
-                                "Select an Endorsement",
-                                if sorting { 26.0 } else { 32.0 },
-                                PEARL,
-                            )
-                            .font_weight(FontWeight::BOLD)
-                            .line_height(px(if sorting {
-                                30.0
-                            } else {
-                                36.0
-                            })),
-                        )
-                        .when(!sorting, |panel| {
-                            panel.child(mono("PICK ONE STAMP FOR THE SATCHEL", 10.0, PEARL_DIM))
-                        })
-                        .child(cards)
-                        .child(mono(
-                            "PRESS 1 \u{00b7} 2 \u{00b7} 3 OR CLICK A CARD",
-                            10.0,
-                            PEARL_DIM,
-                        )),
-                )
-            }
-            Phase::Won => Some(self.end_card(true, cx)),
-            Phase::Lost => Some(self.end_card(false, cx)),
-            Phase::Combat | Phase::Explore | Phase::Cleared => None,
-        }
-    }
-
-    fn end_card(&self, won: bool, cx: &mut Context<Self>) -> Div {
-        let (badge, title, sub, color) = if won {
-            (
-                "DISPATCH COMPLETE",
-                "Delivered",
-                "THE LAST LETTER REACHED A HAND THAT COULD HOLD IT.",
-                BRASS,
-            )
-        } else {
-            (
-                "DISPATCH FAILED",
-                "Returned to Sender",
-                "HULL BREACHED. THE TIDE KEEPS THE COURIER.",
-                WAX,
-            )
-        };
-        let mut card = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .bg(rgba(0x040b0de0))
-            .child(mono(badge, 10.0, color).font_weight(FontWeight::BOLD))
-            .child(
-                serif(title, 42.0, color)
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(46.0)),
-            )
-            .child(mono(sub, 11.0, PEARL))
-            .children(
-                self.game
-                    .killing_blow
-                    .filter(|_| !won)
-                    .map(|blow| killing_blow_card(blow.attacker(), blow.counterplay())),
-            )
-            .child(rule_alpha(0xede8d833).w(px(280.0)))
-            .child(mono(
-                format!(
-                    "CHAMBER {}/{} \u{00b7} {} SORTED \u{00b7} {} \u{00b7} DOC {}",
-                    self.game.chamber.max(1),
-                    CHAMBERS,
-                    self.game.kills,
-                    clock(self.game.time),
-                    self.doc_no()
-                ),
-                11.0,
-                PEARL_DIM,
-            ))
-            .child(
-                mono(format!("DELIVERY SEED {}", self.game.seed()), 11.0, PEARL)
-                    .font_weight(FontWeight::BOLD),
-            );
-
-        if !self.boons.is_empty() {
-            let mut row = div().flex().flex_row().gap(px(8.0));
-            for (i, b) in self.boons.iter().enumerate() {
-                row = row.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(3.0))
-                        .bg(rgba(HUD_BG))
-                        .border_1()
-                        .border_color(rgba(HUD_BORDER))
-                        .child(mono(roman(i + 1), 9.0, BRASS).font_weight(FontWeight::BOLD))
-                        .child(mono(b.title(), 10.0, PEARL)),
-                );
-            }
-            card = card.child(row);
-        }
-
-        card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .mt(px(2.0))
-                .child(
-                    div()
-                        .id("restart-btn")
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(color))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.restart(false);
-                            cx.notify();
-                        }))
-                        .child(
-                            mono("ENTER / R \u{2014} FRESH RUN", 11.0, INK)
-                                .font_weight(FontWeight::BOLD),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("retry-btn")
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(HUD_BG))
-                        .border_1()
-                        .border_color(rgb(color))
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(GLOW)))
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.retry();
-                            cx.notify();
-                        }))
-                        .child(
-                            mono("P \u{2014} RETRY SAME SEED", 11.0, PEARL)
-                                .font_weight(FontWeight::BOLD),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("drill-btn")
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(HUD_BG))
-                        .border_1()
-                        .border_color(rgba(HUD_BORDER))
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(GLOW)))
-                        .on_click(cx.listener(|this, _e, _w, cx| {
-                            this.restart(true);
-                            cx.notify();
-                        }))
-                        .child(mono("T \u{2014} DRILL FIRST", 10.0, PEARL_DIM)),
-                ),
-        )
+        Some(scene::screen_to_world(
+            mx - m.bx,
+            my - m.by,
+            m.bw,
+            m.bh,
+            &self.game,
+        ))
     }
 }
 
@@ -2463,5 +1002,190 @@ mod mail_lifecycle_tests {
             mail.step(&g, false, true);
         }
         assert_eq!(mail.elapsed, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod shell_input_tests {
+    use super::*;
+
+    fn assert_vec_close(a: Vec2, b: Vec2) {
+        assert!((a.x - b.x).abs() < 1e-4, "x {} != {}", a.x, b.x);
+        assert!((a.y - b.y).abs() < 1e-4, "y {} != {}", a.y, b.y);
+    }
+
+    #[test]
+    fn alias_movement_keys_are_independent() {
+        let mut m = InputModel::default();
+        m.key_down(UiMode::Play, "w", true, false);
+        m.key_down(UiMode::Play, "up", true, false);
+        // Releasing W must not cancel the Up arrow.
+        m.key_up("w");
+        assert!(m.held.up && !m.held.w);
+        assert_vec_close(
+            movement_from_held(&m.held),
+            Vec2::new(-0.70710678, 0.70710678),
+        );
+        m.key_up("up");
+        assert_eq!(movement_from_held(&m.held), Vec2::ZERO);
+        // A stale repeat cannot re-arm a released key.
+        m.key_down(UiMode::Play, "w", false, false);
+        assert!(!m.held.w);
+    }
+
+    #[test]
+    fn pause_releases_input_and_repeats_cannot_resurrect_it() {
+        let mut m = InputModel::default();
+        m.key_down(UiMode::Play, "w", true, false);
+        m.key_down(UiMode::Play, "j", true, true);
+        assert!(m.held.w);
+        assert!(m.latch.strike);
+
+        // Esc pauses; the shell drops all held/latched input.
+        assert_eq!(
+            m.key_down(UiMode::Play, "escape", true, true),
+            Some(MenuAction::Pause)
+        );
+        m.release_all();
+        assert!(!m.held.w && !m.latch.strike);
+
+        // Stale repeats while paused never re-arm anything.
+        m.key_down(UiMode::Paused, "w", false, false);
+        m.key_down(UiMode::Paused, "j", false, false);
+        assert!(!m.held.w && !m.latch.strike);
+
+        // Resuming requires fresh presses; repeats cannot resurrect held keys.
+        assert_eq!(
+            m.key_down(UiMode::Paused, "escape", true, false),
+            Some(MenuAction::Resume)
+        );
+        m.key_down(UiMode::Play, "j", false, true);
+        assert!(!m.latch.strike && !m.held.strike_key);
+        m.key_down(UiMode::Play, "j", true, true);
+        assert!(m.latch.strike && m.held.strike_key);
+    }
+
+    #[test]
+    fn strikes_and_casts_only_register_in_combat() {
+        let mut m = InputModel::default();
+        // In a hall, strike/cast presses are ignored entirely...
+        m.key_down(UiMode::Play, "j", true, false);
+        m.key_down(UiMode::Play, "k", true, false);
+        assert!(!m.held.strike_key && !m.held.cast_key);
+        assert!(!m.latch.strike && !m.latch.cast);
+
+        // Fresh presses arm combat input; repeats keep it armed without ever
+        // re-triggering the edge, and a released key stays dead.
+        m.key_down(UiMode::Play, "j", true, true);
+        assert!(m.held.strike_key && m.latch.strike);
+        m.end_step();
+        m.key_down(UiMode::Play, "j", false, true);
+        assert!(m.held.strike_key);
+        assert!(!m.latch.strike);
+        m.key_up("j");
+        m.key_down(UiMode::Play, "j", false, true);
+        assert!(!m.held.strike_key && !m.latch.strike);
+
+        // Pointer attacks follow the same rule.
+        let mut m = InputModel::default();
+        m.primary_down(false);
+        assert!(!m.held.lmb && !m.latch.strike);
+        m.secondary_down(true);
+        assert!(m.held.rmb && m.latch.cast);
+    }
+
+    #[test]
+    fn leaving_combat_releases_strike_cast() {
+        let mut m = InputModel::default();
+        m.key_down(UiMode::Play, "j", true, true);
+        m.key_down(UiMode::Play, "k", true, true);
+        m.primary_down(true);
+        m.release_combat();
+        assert!(!m.held.strike_key && !m.held.cast_key);
+        assert!(!m.held.lmb && !m.held.rmb);
+        assert!(!m.latch.strike && !m.latch.cast);
+    }
+
+    #[test]
+    fn escape_pauses_and_resumes_the_choice_too() {
+        assert_eq!(mode_for(false, false, Phase::Choice), UiMode::Choice);
+        let mut m = InputModel::default();
+        assert_eq!(
+            m.key_down(UiMode::Choice, "escape", true, false),
+            Some(MenuAction::Pause)
+        );
+        // Focus loss pauses choice phases the same way it pauses play.
+        assert_eq!(mode_for(false, true, Phase::Choice), UiMode::Paused);
+        assert_eq!(
+            m.key_down(UiMode::Paused, "escape", true, false),
+            Some(MenuAction::Resume)
+        );
+    }
+
+    #[test]
+    fn numeric_choice_keys_apply_only_while_visible() {
+        let mut m = InputModel::default();
+        assert_eq!(
+            m.key_down(UiMode::Choice, "1", true, false),
+            Some(MenuAction::Choose(0))
+        );
+        assert_eq!(
+            m.key_down(UiMode::Choice, "3", true, false),
+            Some(MenuAction::Choose(2))
+        );
+        assert_eq!(m.key_down(UiMode::Play, "1", true, false), None);
+        assert_eq!(m.key_down(UiMode::Title, "1", true, false), None);
+        assert_eq!(m.key_down(UiMode::Results, "1", true, false), None);
+    }
+
+    #[test]
+    fn menus_drive_actions_and_ignore_repeats() {
+        let mut m = InputModel::default();
+        assert_eq!(
+            m.key_down(UiMode::Title, "space", true, false),
+            Some(MenuAction::Dispatch)
+        );
+        assert_eq!(
+            m.key_down(UiMode::Title, "t", true, false),
+            Some(MenuAction::Drill)
+        );
+        assert_eq!(
+            m.key_down(UiMode::Title, "o", true, false),
+            Some(MenuAction::OpenSettings)
+        );
+        // Repeats of menu keys are inert.
+        assert_eq!(m.key_down(UiMode::Title, "space", false, false), None);
+        assert_eq!(m.key_down(UiMode::Paused, "escape", false, false), None);
+        assert_eq!(m.key_down(UiMode::Results, "r", false, false), None);
+        assert_eq!(
+            m.key_down(UiMode::Results, "o", true, false),
+            Some(MenuAction::OpenSettings)
+        );
+        assert_eq!(
+            m.key_down(UiMode::Paused, "o", true, false),
+            Some(MenuAction::OpenSettings)
+        );
+        assert_eq!(
+            m.key_down(UiMode::Play, "escape", true, true),
+            Some(MenuAction::Pause)
+        );
+        assert_eq!(
+            m.key_down(UiMode::Play, "tab", true, true),
+            Some(MenuAction::SkipDrill)
+        );
+        assert_eq!(m.key_down(UiMode::Play, "tab", false, true), None);
+    }
+
+    #[test]
+    fn overlay_precedence_and_idle_modes() {
+        assert_eq!(mode_for(true, true, Phase::Combat), UiMode::Settings);
+        assert_eq!(mode_for(true, false, Phase::Ready), UiMode::Settings);
+        assert_eq!(mode_for(false, true, Phase::Explore), UiMode::Paused);
+        assert_eq!(mode_for(false, false, Phase::Ready), UiMode::Title);
+        assert_eq!(mode_for(false, false, Phase::Combat), UiMode::Play);
+        assert_eq!(mode_for(false, false, Phase::Cleared), UiMode::Play);
+        assert_eq!(mode_for(false, false, Phase::Choice), UiMode::Choice);
+        assert_eq!(mode_for(false, false, Phase::Won), UiMode::Results);
+        assert_eq!(mode_for(false, false, Phase::Lost), UiMode::Results);
     }
 }

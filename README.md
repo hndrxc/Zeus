@@ -8,7 +8,7 @@ Extract `dead-letter-windows-x64.zip` and launch `dead-letter.exe`. If you have 
 
 | Input | Action |
 | --- | --- |
-| Enter, Space or left click | Start from the title screen |
+| Enter, Space or click Dispatch | Start from the title screen |
 | WASD or arrow keys | Move relative to the screen |
 | Mouse | Aim at a point on the floor |
 | Left mouse button or J | Strike. Hold to chain a slash, a backhand and a finishing chop. A swing can cut hostile projectiles in front of the courier. |
@@ -16,8 +16,9 @@ Extract `dead-letter-windows-x64.zip` and launch `dead-letter.exe`. If you have 
 | Space in a hall, during combat or in a cleared room | Dash with brief invulnerability |
 | E | Interact with the door or sign at hand: enter a doorway, return to a cleared stop, or continue onward |
 | 1, 2, 3 or click an endorsement | Choose an upgrade between chambers |
-| Esc | Pause or resume play. Losing window focus also pauses. |
-| O or click Settings on the title or pause menu | Open Settings |
+| Esc | Pause or resume play, including endorsement selection. Losing window focus also pauses. |
+| Enter or click Resume | Resume from the pause menu |
+| O or click Settings on the title, pause or results menu | Open Settings |
 | Enter, R or click Fresh run | Start a fresh run after victory or defeat |
 | P or click Retry same seed | Retry the finished delivery after victory or defeat |
 | Tab or click Skip drill | Skip the opening drill |
@@ -25,11 +26,13 @@ Extract `dead-letter-windows-x64.zip` and launch `dead-letter.exe`. If you have 
 
 For keyboard-only play, J and K aim in the movement direction, or along the courier’s last facing when standing still. E opens doors and passages; the door prompt says what it does. Move the mouse to return to pointer aiming.
 
-Settings lets you hide the in-arena aim marker without changing how aiming works, or hide the title and pause control hints. Changes save immediately for the current user and survive game restarts. **Reset Defaults** turns both options back on. Missing, damaged or older settings files start the game with defaults.
+Settings lets you hide the aim marker without changing how aiming works, or hide the title and pause control hints. Changes save immediately for the current user and survive game restarts. **Reset Defaults** turns both options back on. Missing, damaged or older settings files start the game with defaults.
 
 The file is `%APPDATA%\dead-letter\settings.json` on Windows, `~/Library/Application Support/dead-letter/settings.json` on macOS, and `$XDG_CONFIG_HOME/dead-letter/settings.json` (or `~/.config/dead-letter/settings.json`) on Linux.
 
 The results screen shows the full delivery seed. A same-seed retry returns to the Sorting Floor hall entrance, skipping the drill, and repeats the waves and endorsement offers when you use the same inputs and make the same choices. The way you walk a hall never changes the seeded waves or offers.
+
+The delivery timer counts active play in halls and chambers, including the opening drill. It stops while paused, choosing an endorsement, or viewing the results.
 
 ## A delivery from start to finish
 
@@ -39,7 +42,7 @@ Before the first two fights, follow the route card and the door prompts to the d
 2. **Dead Letter Vault.** Walk through the archive stacks to reach the Vault chamber. Clear three waves of mixed clerks. The second and third Vault waves each bring a Ward Clerk, a support enemy that shields the nearest nearby Bailiff or Censor; that recipient takes 60% less damage. A diamond marks the Ward Clerk, a shield marks the protected recipient, and a lavender tether shows the active connection. Defeat the Ward Clerk or separate the two to drop the protection. Support placement follows the delivery seed. After each of the first two required stops, the onward door opens the endorsement pick: choose one of three. The choice applies for the run; the repair before the next encounter restores 25 HP up to your maximum. Optional side encounters sort no endorsements. Once the reserve is cleared, an optional CAST BOOST pickup waits on the floor opposite the return door: a cast-speed charge that cuts cast cooldown to 0.65x for the next 20 seconds of active simulation. The boost only counts time the game is running — pausing holds its countdown where it is — and an unclaimed boost remains for a revisit.
 3. **Postmaster’s Office.** Look for the postmaster’s desk and crest behind the floor. Face the Postmaster. At half health the boss briefly becomes invulnerable and begins its second shift. Watch the floor markings for charge lanes and projectile patterns.
 
-Each endorsement card lists the stats it changes as current → resulting values, so you can compare the real effect of each pick. Move speed and strike reach also show the percentage change. The Pressure Valve card shows your hull on entering the next chamber, after the 25 HP repair, without and with the valve. Pressing 1, 2 or 3 or clicking a card applies exactly what the card shows. On the Sorting Floor the pick stays anchored low so the lane and the travelling sack remain in view; the cards keep the same stats, keys and clicks.
+Each endorsement card lists the stats it changes as current → resulting values, so you can compare the real effect of each pick. Move speed and strike reach also show the percentage change. The Pressure Valve card shows your hull after the 25 HP repair, without and with the valve. Press 1, 2 or 3 or click a card to apply it and proceed to the destination shown. Both picks dock at the bottom so you can still see the chamber.
 
 ## Build and test
 
@@ -64,7 +67,8 @@ To publish, update the package version in Cargo.toml and Cargo.lock, merge the t
 | --- | --- |
 | [src/engine.rs](src/engine.rs) | Advances the game one 60 Hz tick at a time. Owns player and enemy state, collisions, projectiles, waves, endorsements, hall walking and its camera, and simulation tests. |
 | [src/floor.rs](src/floor.rs) | Loads the hall layouts and resolves the courier's movement against their walls, counters, racks and railings. |
-| [src/main.rs](src/main.rs) | Hosts the GPUI window. Translates key and mouse events into game inputs, drives the fixed-step clock, and draws the full-screen HUD and menus. |
+| [src/main.rs](src/main.rs) | Hosts the GPUI window, routes keyboard and pointer input, and drives the fixed-step game loop. |
+| [src/ui.rs](src/ui.rs) | Draws the full-window HUD, objective prompts, and menus. |
 | [src/settings.rs](src/settings.rs) | Loads and saves versioned per-user preferences. |
 | [src/scene.rs](src/scene.rs) | Projects world positions through the camera onto the arena or hall, maps cursor positions back to the ground, selects sprite frames, and layers actors, scenery the courier stands behind, attack warnings and effects. |
 | [assets/](assets/) | Contains the baked chamber backgrounds, the hall layouts and baked hall art in `assets/floors/`, directional animation frames, character stills, the Sorting Floor mail sack frames and foreground under `assets/sorting_mail/`, and editable Blender character scenes. |
